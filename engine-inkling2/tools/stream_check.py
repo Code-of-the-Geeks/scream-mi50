@@ -356,6 +356,50 @@ class Streaming(unittest.TestCase):
         self.finish(conn)
         self.assertEqual(frames(response)[-1], b"[DONE]")
 
+    def test_schema_retry_keeps_unvalidated_content_out_of_stream(self):
+        schema = {"type": "object", "properties": {"answer": {"type": "integer"}},
+                  "required": ["answer"]}
+        response_format = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
+        response = self.resources.enter_context(
+            self.request(tool_choice="none", response_format=response_format, max_tokens=64).getresponse())
+        self.assertEqual(next_frame(response)["choices"][0]["delta"]["role"], "assistant")
+        conn, initial = self.engine()
+        self.assertEqual(initial["max"], 64)
+        engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer": "wrong"}'])
+        self.finish(conn)
+        conn, retry = self.engine()
+        self.assertEqual(retry["max"], 64)
+        self.assertEqual(next_frame(response), b": keepalive")
+        engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
+        self.finish(conn)
+
+        events = frames(response)
+        chunks = [e for e in events if isinstance(e, dict)]
+        content = "".join(e["choices"][0]["delta"].get("content", "") for e in chunks)
+        self.assertEqual(json.loads(content), {"answer": 42})
+        self.assertEqual(chunks[-1]["timings"]["json_schema"], "retry")
+        self.assertEqual(events[-1], b"[DONE]")
+
+    def test_streaming_reserves_answer_tokens_under_max_completion_tokens(self):
+        self.ink.BUDGET_IDS.append(ord("!"))
+        response = self.resources.enter_context(
+            self.request(tool_choice="none", max_completion_tokens=32).getresponse())
+        conn, initial = self.engine()
+        self.assertEqual(initial["max"], 32)
+        engine_record(conn, t=[self.ink.T_THINK, *b"0123456789abcdefghijklmn."])
+        self.assertEqual(conn.recv(1), b"")
+
+        conn, resumed = self.engine()
+        self.assertEqual(resumed["tokens"][-4:],
+                         [ord("!"), self.ink.T_END, self.ink.T_MODEL, self.ink.T_TEXT])
+        self.assertEqual(resumed["max"], 32 - (len(resumed["tokens"]) - len(initial["tokens"])))
+        engine_record(conn, t=[ord("y")])
+        self.finish(conn)
+        events = frames(response)
+        self.assertEqual(events[-2]["timings"]["answer_reserve_cut"], 1)
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(events[-1], b"[DONE]")
+
     def test_validation_before_sse(self):
         with self.request(mtp="not a number").getresponse() as response:
             self.assertEqual(response.status, 400)
