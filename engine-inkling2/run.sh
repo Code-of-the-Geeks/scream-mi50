@@ -34,6 +34,10 @@ H=$(cd "$(dirname "$0")" && pwd); B=$H/build
 D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT]}; CTX=${2:-32768}; CTX_SET=${2:+1}; PORT=${3:-8080}
 case "$CTX" in 256k|256K) CTX=262144 ;; 512k|512K) CTX=524288 ;; esac
 [[ "$CTX" =~ ^[0-9]+$ ]] && [ "$CTX" -le 524288 ] || { echo "CTX: a number up to 524288, 256k or 512k" >&2; exit 2; }
+# INK2_MULTI needs both cards (ink2_tpb: production's layout split over the two cards; ink2_pp: half of the layers on each card)
+if [ -n "${INK2_MULTI:-}" ] && [ "${INK2_CARDS:-2}" = 1 ]; then
+  echo "INK2_MULTI=$INK2_MULTI needs both cards; with INK2_CARDS=1 the one-card build serves one conversation at a time" >&2; exit 2
+fi
 # everything below (this script's, the engine's and the server's lines) also goes to a log file, each line with its time:
 # INK2_LOG (default DATA/ink2-PORT.log, appended; 0 = the terminal only). The writer ignores Ctrl-C, so the last lines get in
 LOG=${INK2_LOG:-$D/ink2-$PORT.log}
