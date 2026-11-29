@@ -381,6 +381,48 @@ Sampling stops the repeating, but it does not shorten a long reasoning: at 126.5
 they began. Against that the [reasoning budget](#a-budget-for-the-reasoning-p75-27-nov) helps, and greedy writes code a
 little better and faster. Drafts are accepted less often when the text is sampled.
 
+## JSON by schema, and an answer at the length limit (p78, 29 Nov)
+
+Two fixes in `serve/ink2_server.py`, both asked for in issue #22:
+
+**`response_format`.** Before, the server ignored it. Now a request with `{"type": "json_schema", "json_schema": {"schema":
+…, "strict": …}}` or `{"type": "json_object"}` (and no tools) works like this:
+1. The schema goes to the model as a system message after the last message: one JSON value, nothing around it, only the
+   keys and types the schema gives.
+2. The server holds the answer's text back (also when streaming), takes the JSON value out of it (code fences and words
+   around it are dropped) and checks it against the schema. The check covers `type`, `required`, `properties`,
+   `additionalProperties` (off by default with `strict`), `items`, `enum`, `const`, `anyOf` and `oneOf`.
+3. A wrong answer gets one more turn: the model sees what was wrong and writes the JSON again.
+4. If it is still wrong, the server drops undeclared keys and casts values where the schema's type allows it ("14" to 14,
+   5000 to "5000", "true" to true).
+5. The client gets the JSON alone. `timings.json_schema` says how it went: `ok`, `retry`, `coerced` or `invalid` (sent as
+   the model wrote it).
+
+The server does not constrain the sampling: the engine writes as always, and the check comes after. A request without
+`response_format` is unchanged.
+
+**An answer at `max_tokens`.** A reasoning that ran into the reply's length limit used to end the reply with an empty
+answer, HTTP 200. Now the server keeps the last `INK2_ANSWER_RESERVE` tokens (512; at most a quarter of `max_tokens`) for
+the answer. A reasoning that reaches `max_tokens` minus that is closed at its next sentence end (or a quarter of the reserve
+later) the same way as [the budget](#a-budget-for-the-reasoning-p75-27-nov) closes it, and the model writes its answer.
+`timings.answer_reserve_cut` is 1 when this happened. A reply whose reasoning ends before that point is the same, bit for
+bit.
+
+Checked on the real engine with DFlash 2, 125 W a card:
+- **Both cards (512k):** four short requests (low, medium, high, one with a tool) give the same output as the server before
+  (4/4).
+  - Three requests with a strict schema of four keys: the server before gave valid JSON 0 times out of 3 (its own keys:
+    `component`, `bin`, `qty` …); p78 gave valid JSON 3 times out of 3 at the first try.
+  - A counting question at effort high with `max_tokens` 300: before, an empty answer after 1,133 characters of reasoning;
+    with p78 the reasoning was closed at 243 tokens and the answer (300) was right.
+- **One card** (`INK2_CARDS=1`): the same four requests 4/4, the schema 3/3, the answer at 300 there.
+- **`INK2_MULTI=tpb`** (its server made by `make_multi.py` from this file): the same, and two conversations at once.
+- With a fake engine: a valid answer, an answer in a code fence, one fixed by the second turn, one fixed by the casts, and
+  the same requests to the engine as before where no `response_format` was set. Each was checked streamed and not
+  streamed.
+
+`INK2_JSON_SCHEMA=0` ignores `response_format` as before; `INK2_ANSWER_RESERVE=0` turns the reserve off.
+
 ## Attention at depth: the int8 rows up front (p70, p72, 27 Nov)
 
 [![Inkling 2 Mini, p70 + p72: writing at 240k 36.8 to 43.5 tok/s without drafts and 38.4 to 42.2 with them, every token the same, 185 W a card](inkling2-p72.jpg)](#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov)
@@ -1402,7 +1444,9 @@ and (p76) `INK2_SAMPLING` (0 = greedy, the request's temperature ignored; 1 = it
 `INK2_MIN_P` (0.05, for a sampled request that names none), and for tests `INK2_FORCE_TEMP` / `INK2_FORCE_MIN_P` (every
 request at that temperature / min-p), see [Sampling](#sampling-a-choice-greedy-by-default-p76-27-nov), and (p77)
 `INK2_EMPTY_STEP` (1: an agent's step without text or a call gets a system message once and the model writes on; 0 = off) and
-`INK2_EMPTY_NOTE` (that message's text), see [above](#an-agents-step-never-ends-without-a-word-p77-27-nov).
+`INK2_EMPTY_NOTE` (that message's text), see [above](#an-agents-step-never-ends-without-a-word-p77-27-nov), and (p78)
+`INK2_JSON_SCHEMA` (1: `response_format` is honoured; 0 = ignored) and `INK2_ANSWER_RESERVE` (512: tokens kept for the
+answer at `max_tokens`; 0 = off), see [JSON by schema](#json-by-schema-and-an-answer-at-the-length-limit-p78-29-nov).
 Engine flags: `--model`, `--mtp`, `--draft-vocab`, `--ctx`,
 `--serve SOCK`, or `--tokens FILE [--gen N] [--logits F] [--logits-all F] [--dump DIR]` for tests (`--logits-all`: every row of the last window).
 

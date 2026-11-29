@@ -680,6 +680,139 @@ if THINK_BUDGET == [0]:
 BUDGET_WAIT = 512   # p75: tokens past the budget a reasoning may take to end its sentence
 BUDGET_NOTE = "\n\nI have thought about this long enough and I have what I need, so I stop thinking here and write the answer now."
 BUDGET_IDS = []
+ANSWER_RESERVE = int(os.environ.get("INK2_ANSWER_RESERVE", "512"))   # p78: tokens kept for the answer at the length limit (0: off)
+JSON_SCHEMA = int(os.environ.get("INK2_JSON_SCHEMA", "1"))   # p78: honour response_format (0: ignored as before)
+JSON_NOTE = ("Answer with exactly one JSON value and nothing else: no code fences, no comments, no text before or after it."
+             "{schema}")
+JSON_RETRY = ("Your answer did not match the required JSON schema: {errors}. Answer again with only the corrected JSON, using only "
+              "the keys and the types the schema gives.")
+
+
+def answer_reserve(mx):
+    """p78: the tokens a reply keeps for its answer: a reasoning still running at mx - this is closed"""
+    return min(ANSWER_RESERVE, mx // 4) if ANSWER_RESERVE > 0 and mx >= 16 else 0
+
+
+def json_mode(body):
+    """p78: (schema or None, strict) when the request asks for JSON (response_format json_schema / json_object), else None"""
+    rf = body.get("response_format") if JSON_SCHEMA else None
+    if not isinstance(rf, dict):
+        return None
+    if rf.get("type") == "json_object":
+        return None, False
+    if rf.get("type") == "json_schema":
+        js = rf.get("json_schema") or {}
+        sc = js.get("schema") if isinstance(js, dict) else None
+        return (sc if isinstance(sc, dict) else None), bool(isinstance(js, dict) and js.get("strict"))
+    return None
+
+
+def json_take(text):
+    """p78: the JSON value in a reply's content (fences and words around it dropped), or raises ValueError"""
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[1] if "\n" in t else t[3:]
+        t = t.rsplit("```", 1)[0]
+    try:
+        return json.loads(t)
+    except ValueError:
+        pass
+    starts = [i for i in (t.find("{"), t.find("[")) if i >= 0]
+    if not starts:
+        raise ValueError("no JSON object in the answer")
+    a = min(starts)
+    b = t.rfind("}" if t[a] == "{" else "]")
+    if b <= a:
+        raise ValueError("no complete JSON value in the answer")
+    return json.loads(t[a:b + 1])
+
+
+_JT = {"string": str, "boolean": bool, "object": dict, "array": list}
+
+
+def _is(v, ty):
+    if ty == "integer":
+        return isinstance(v, int) and not isinstance(v, bool) or (isinstance(v, float) and v.is_integer())
+    if ty == "number":
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if ty == "null":
+        return v is None
+    return isinstance(v, _JT.get(ty, object))
+
+
+def json_errors(v, sc, strict, path="$", out=None):
+    """p78: what in v breaks schema sc (a JSON Schema subset), as short texts"""
+    out = [] if out is None else out
+    if not isinstance(sc, dict) or len(out) > 20:
+        return out
+    for key in ("anyOf", "oneOf"):
+        if isinstance(sc.get(key), list) and sc[key]:
+            if not any(not json_errors(v, x, strict, path) for x in sc[key]):
+                out.append(f"{path} matches none of the allowed forms")
+            return out
+    ty = sc.get("type")
+    tys = ty if isinstance(ty, list) else [ty] if ty else []
+    if tys and not any(_is(v, t) for t in tys):
+        out.append(f"{path} must be {' or '.join(tys)}, not {type(v).__name__ if v is not None else 'null'}")
+        return out
+    if "enum" in sc and v not in sc["enum"]:
+        out.append(f"{path} must be one of {json.dumps(sc['enum'], ensure_ascii=False)[:200]}")
+    if "const" in sc and v != sc["const"]:
+        out.append(f"{path} must be {json.dumps(sc['const'], ensure_ascii=False)[:100]}")
+    if isinstance(v, dict):
+        props = sc.get("properties") if isinstance(sc.get("properties"), dict) else {}
+        for k in sc.get("required") or []:
+            if k not in v:
+                out.append(f"{path} lacks the key {k!r}")
+        extra_ok = sc.get("additionalProperties", not strict)
+        for k, x in v.items():
+            if k in props:
+                json_errors(x, props[k], strict, f"{path}.{k}", out)
+            elif extra_ok is False:
+                out.append(f"{path} has the key {k!r}, which the schema does not declare")
+            elif isinstance(extra_ok, dict):
+                json_errors(x, extra_ok, strict, f"{path}.{k}", out)
+    if isinstance(v, list) and isinstance(sc.get("items"), dict):
+        for i, x in enumerate(v):
+            json_errors(x, sc["items"], strict, f"{path}[{i}]", out)
+    return out
+
+
+def json_coerce(v, sc, strict):
+    """p78: v with undeclared keys dropped where they are not allowed and values cast where the schema's type allows it"""
+    if not isinstance(sc, dict):
+        return v
+    ty = sc.get("type")
+    tys = ty if isinstance(ty, list) else [ty] if ty else []
+    if tys and not any(_is(v, t) for t in tys):
+        for t in tys:
+            try:
+                if t == "integer" and isinstance(v, str) and v.strip().lstrip("-").isdigit():
+                    return int(v.strip())
+                if t == "integer" and isinstance(v, float) and v.is_integer():
+                    return int(v)
+                if t == "number" and isinstance(v, str):
+                    return float(v.strip()) if "." in v or "e" in v.lower() else int(v.strip())
+                if t == "string" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return str(v)
+                if t == "boolean" and isinstance(v, str) and v.strip().lower() in ("true", "false"):
+                    return v.strip().lower() == "true"
+            except ValueError:
+                pass
+    if isinstance(v, dict):
+        props = sc.get("properties") if isinstance(sc.get("properties"), dict) else {}
+        extra_ok = sc.get("additionalProperties", not strict)
+        return {k: json_coerce(x, props.get(k, extra_ok if isinstance(extra_ok, dict) else None), strict) for k, x in v.items()
+                if k in props or extra_ok is not False}
+    if isinstance(v, list) and isinstance(sc.get("items"), dict):
+        return [json_coerce(x, sc["items"], strict) for x in v]
+    return v
+
+
+def json_note(mode):
+    sc = mode[0]
+    return JSON_NOTE.format(schema=" It must match this JSON schema, with only the keys it declares and the types it gives:\n"
+                                   + json.dumps(sc, ensure_ascii=False) if sc else "")
 _SENT_END = re.compile(r"(?:[.!?:;](?:[\"')\]]*)\s|\n)$")
 
 
@@ -777,7 +910,7 @@ def turn_loop2(messages):
     return None
 
 
-def reply(ids, mx, req, on_part=None, mode="c", gone=None, budget=0, tools=False):
+def reply(ids, mx, req, on_part=None, mode="c", gone=None, budget=0, tools=False, reserve=0):
     """The engine's reply to the prompt ids, at most mx tokens: (tokens, totals, stopped). Each token's parts go to
     on_part(kind, val) as they come ("r" reasoning, "c" content, "tool" a call). A loop in the reasoning (Loop) stops
     the engine; the reasoning is kept up to the end of the block's first copy, closed by NUDGE, and the model writes its
@@ -827,6 +960,11 @@ def reply(ids, mx, req, on_part=None, mode="c", gone=None, budget=0, tools=False
                                 and (r_n >= budget + BUDGET_WAIT or _SENT_END.search(guard.text[-8:]))):
                             keep, bud = len(out), True
                             break
+                        if (reserve and parts.mode == "r" and len(out) >= mx - reserve and not tot.get("reserve")   # p78
+                                and (len(out) >= mx - reserve + reserve // 4 or _SENT_END.search(guard.text[-8:]))):
+                            keep, bud = len(out), True
+                            tot["reserve"] = 1
+                            break
                     STATE["n_decoded"], STATE["part"] = len(out), parts.mode
                     if keep is not None:
                         break
@@ -871,10 +1009,14 @@ def reply(ids, mx, req, on_part=None, mode="c", gone=None, budget=0, tools=False
         if bud:   # p75: the reasoning over its budget, closed at a sentence end; not a loop cut
             bud = False
             tot["budget"] = r_n
+            if tot.get("reserve") == 1:   # p78: the length limit's reserve, not the effort's budget
+                tot["reserve"] = 2
+                print(f"ink2_server: the reasoning reached the reply's length limit ({len(out)} of {mx} tokens): closed, {mx - len(out)} left for the answer", file=sys.stderr, flush=True)
             if not BUDGET_IDS:
                 BUDGET_IDS.extend(i for i in tokenize(BUDGET_NOTE) if i not in SPECIAL)
             forced = BUDGET_IDS + [T_END, T_MODEL, T_TEXT]
-            print(f"ink2_server: the reasoning reached its budget ({r_n} tokens, limit {budget}): closed, the model writes its answer",
+            if tot.get("reserve") != 2:   # p78
+                print(f"ink2_server: the reasoning reached its budget ({r_n} tokens, limit {budget}): closed, the model writes its answer",
                   file=sys.stderr, flush=True)
             if len(out) + len(forced) >= mx:
                 return shown(False)
@@ -1020,7 +1162,9 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             images = []
-            ids, starts = TOKENS.ids(render(body.get("messages") or [], effort_of(body), tools, images))
+            jmode = json_mode(body) if not tools else None   # p78: the schema as a system message after the last message
+            msgs = (body.get("messages") or []) + ([{"role": "system", "content": json_note(jmode)}] if jmode else [])
+            ids, starts = TOKENS.ids(render(msgs, effort_of(body), tools, images))
             t_tok = time.time() - t0
             ids, img_req = place_images(ids, images, starts)
         except Exception as ex:
@@ -1056,6 +1200,7 @@ class H(BaseHTTPRequestHandler):
             STATE.update(t_start=time.time(), t_note=time.time())
             STATE["requests"] += 1
             calls, on_part, said, dropped = [], None, [], [0]
+            jm = {"buf": [], "state": "ok", "hold": True} if jmode else None   # p78: a JSON answer is checked before it is sent
             if loop:
                 where = {"s": "as a system message", "r": "in the reasoning"}
                 print(f"ink2_server: a loop across turns: {loop[0]} x {what} (the same call, the same result): the note "
@@ -1092,6 +1237,9 @@ class H(BaseHTTPRequestHandler):
                 def on_part(kind, val):
                     if kind == "tool" and looping(val):
                         return
+                    if jm and jm["hold"] and kind == "c":   # p78
+                        jm["buf"].append(val)
+                        return
                     if kind == "c" and val.strip():
                         said.append(1)
                     if kind == "tool":
@@ -1107,7 +1255,7 @@ class H(BaseHTTPRequestHandler):
                     on_part("r", note)
             try:
                 out, tot, stopped = reply(ids, mx, req, on_part, mode="r" if loop and note else "c", gone=self._gone,
-                                          budget=think_budget(effort_of(body), bool(tools)), tools=bool(tools))   # p75, p77
+                                          budget=think_budget(effort_of(body), bool(tools)), tools=bool(tools), reserve=answer_reserve(mx))   # p75, p77, p78
             except (BrokenPipeError, ConnectionResetError):   # closing the engine's socket stopped it at its next write
                 print(f"ink2_server: request: the client left after {STATE['n_decoded']} written tokens ({len(ids)} prompt tokens); "
                       f"the engine stopped", file=sys.stderr, flush=True)
@@ -1133,6 +1281,56 @@ class H(BaseHTTPRequestHandler):
                                       "function": {"name": val["name"], "arguments": val["arguments"]}})
                     else:
                         (think if kind == "r" else content).append(val)
+            if jm and not calls:   # p78: the JSON answer checked, once more on a wrong one, then coerced
+                text = "".join(jm["buf"] if stream else content)
+                errs, val = ["the answer is empty"], None
+                for attempt in (0, 1):
+                    try:
+                        val = json_take(text)
+                        errs = json_errors(val, jmode[0], jmode[1]) if jmode[0] else []
+                    except ValueError as ex:
+                        val, errs = None, [str(ex)]
+                    if not errs or attempt or images or len(ids) + n + 256 >= A.ctx:
+                        break
+                    jm["state"] = "retry"
+                    msgs2 = msgs + [{"role": "assistant", "content": text},
+                                    {"role": "system", "content": JSON_RETRY.format(errors="; ".join(errs[:8]))}]
+                    ids2, _ = TOKENS.ids(render(msgs2, effort_of(body), None, []))
+                    if len(ids2) >= A.ctx - 64:
+                        break
+                    mx2 = max(1, min(mx, A.ctx - len(ids2) - 1))
+                    jm["buf"] = []
+                    out2, tot2, _ = reply(ids2, mx2, dict(req, ckpt=[]), on_part, gone=self._gone,
+                                          budget=think_budget(effort_of(body), False), reserve=answer_reserve(mx2))
+                    n += len(out2)
+                    c2 = []
+                    for kind, v2 in Parts().feed(out2):
+                        if kind == "c":
+                            c2.append(v2)
+                        elif kind == "r" and not stream:
+                            think.append(v2)
+                    text = "".join(jm["buf"] if stream else c2)
+                    out = out2
+                    for k in ("read_s", "write_s", "drafted", "accepted"):
+                        tot[k] += tot2.get(k, 0)
+                if errs and val is not None:
+                    val = json_coerce(val, jmode[0], jmode[1])
+                    errs = json_errors(val, jmode[0], jmode[1]) if jmode[0] else []
+                    jm["state"] = "coerced" if not errs else "invalid"
+                elif errs:
+                    jm["state"] = "invalid"
+                final = json.dumps(val, ensure_ascii=False) if val is not None else text
+                print(f"ink2_server: response_format: {jm['state']}, {len(errs)} errors left{(': ' + errs[0]) if errs else ''}", file=sys.stderr, flush=True)
+                jm["hold"] = False
+                if stream:
+                    on_part("c", final)
+                else:
+                    content = [final]
+            elif jm:
+                jm["hold"] = False
+                if stream:
+                    for v2 in jm["buf"]:
+                        on_part("c", v2)
             if tot.get("loop_end") and not calls and not dropped[0] and not (said if stream else "".join(content).strip()):
                 if stream:   # a reply that ended in a loop with nothing to show says so
                     on_part("c", tot["loop_end"])
@@ -1151,6 +1349,10 @@ class H(BaseHTTPRequestHandler):
                        "draft_n": tot["drafted"], "draft_n_accepted": tot["accepted"]}
             if tot["cuts"]:
                 timings["loop_cuts"] = tot["cuts"]
+            if tot.get("reserve"):
+                timings["answer_reserve_cut"] = 1   # p78
+            if jm:
+                timings["json_schema"] = jm["state"]   # p78
             if tot.get("empty_retry"):
                 timings["empty_step_retry"] = 1   # p77
             if tot.get("call_retry"):
