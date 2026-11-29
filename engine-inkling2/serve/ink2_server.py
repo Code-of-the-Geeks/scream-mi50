@@ -1459,7 +1459,7 @@ class H(BaseHTTPRequestHandler):
                 return True
             def on_part(kind, val):
                 nonlocal said
-                if kind == "tool" and looping(val):
+                if kind == "tool" and (jm or looping(val)):
                     return
                 if jm and jm["hold"] and kind == "c":   # p78
                     jm["buf"].append(val)
@@ -1488,7 +1488,7 @@ class H(BaseHTTPRequestHandler):
                 think, content, pp = [note] if loop and note else [], [], Parts()
                 pp.mode = "r" if loop and note else "c"
                 for kind, val in pp.feed(out):
-                    if kind == "tool" and looping(val):
+                    if kind == "tool" and (jm or looping(val)):
                         continue
                     if kind == "tool":
                         calls.append({"index": len(calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
@@ -1496,28 +1496,31 @@ class H(BaseHTTPRequestHandler):
                     else:
                         (think if kind == "r" else content).append(val)
             n_calls = stream.calls if stream else len(calls)
-            if jm and not n_calls:   # p78: the JSON answer checked, once more on a wrong one, then coerced
+            if jm:   # p78: the JSON answer checked, once more on a wrong one, then coerced
                 text = "".join(jm["buf"] if stream else content)
                 errs, val = ["the answer is empty"], None
+                # The engine's retained output can include internal notes omitted from usage.
+                remaining = mx - len(tot.get("held", out))
                 for attempt in (0, 1):
                     try:
                         val = json_take(text)
                         errs = json_errors(val, jmode[0], jmode[1]) if jmode[0] else []
                     except ValueError as ex:
                         val, errs = None, [str(ex)]
-                    if not errs or attempt or images or len(ids) + n + 256 >= A.ctx:
+                    if not errs or attempt or images or remaining <= 0 or len(ids) + n + 256 >= A.ctx:
                         break
-                    jm["state"] = "retry"
                     msgs2 = msgs + [{"role": "assistant", "content": text},
                                     {"role": "system", "content": JSON_RETRY.format(errors="; ".join(errs[:8]))}]
                     ids2, _ = TOKENS.ids(render(msgs2, effort_of(body), None, []))
                     if len(ids2) >= A.ctx - 64:
                         break
-                    mx2 = max(1, min(mx, A.ctx - len(ids2) - 1))
+                    mx2 = min(remaining, A.ctx - len(ids2) - 1)
+                    jm["state"] = "retry"
                     jm["buf"] = []
-                    out2, tot2, _ = reply(ids2, mx2, dict(req, ckpt=[]), engine_service, on_part if stream else None,
+                    out2, tot2, stopped = reply(ids2, mx2, dict(req, ckpt=[]), engine_service, on_part if stream else None,
                                           budget=think_budget(effort_of(body), False), reserve=answer_reserve(mx2))
                     n += len(out2)
+                    STATE["tokens_out"] += len(out2)
                     c2 = []
                     for kind, v2 in Parts().feed(out2):
                         if kind == "c":
@@ -1541,11 +1544,6 @@ class H(BaseHTTPRequestHandler):
                     on_part("c", final)
                 else:
                     content = [final]
-            elif jm:
-                jm["hold"] = False
-                if stream:
-                    for v2 in jm["buf"]:
-                        on_part("c", v2)
             if tot.get("loop_end") and not n_calls and not dropped[0] and not (said if stream else "".join(content).strip()):
                 if stream:   # a reply that ended in a loop with nothing to show says so
                     on_part("c", tot["loop_end"])
@@ -1557,6 +1555,7 @@ class H(BaseHTTPRequestHandler):
                     on_part("c", stop)
                 else:
                     content.append(stop)
+            w = tot["write_s"] or 1e-9
             finish = "tool_calls" if n_calls else "stop" if stopped or (out and out[-1] == EOS) else "length"
             timings = {"prompt_n": len(ids) - tot["cached"], "cache_n": tot["cached"], "prompt_ms": 1000 * tot["read_s"],
                        "prompt_per_second": (len(ids) - tot["cached"]) / max(tot["read_s"], 1e-9),

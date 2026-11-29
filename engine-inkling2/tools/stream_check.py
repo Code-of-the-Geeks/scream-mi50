@@ -361,24 +361,77 @@ class Streaming(unittest.TestCase):
                   "required": ["answer"]}
         response_format = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
         response = self.resources.enter_context(
-            self.request(tool_choice="none", response_format=response_format, max_tokens=64).getresponse())
+            self.request(tool_choice="none", response_format=response_format, max_tokens=36).getresponse())
         self.assertEqual(next_frame(response)["choices"][0]["delta"]["role"], "assistant")
         conn, initial = self.engine()
-        self.assertEqual(initial["max"], 64)
-        engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer": "wrong"}'])
+        self.assertEqual(initial["max"], 36)
+        wrong = [self.ink.T_TEXT, *b'{"answer": "wrong"}']
+        engine_record(conn, t=wrong)
         self.finish(conn)
         conn, retry = self.engine()
-        self.assertEqual(retry["max"], 64)
+        self.assertEqual(retry["max"], 36 - len(wrong) - 1)
         self.assertEqual(next_frame(response), b": keepalive")
-        engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
-        self.finish(conn)
+        answer = [self.ink.T_TEXT, *b'{"answer":42}']
+        engine_record(conn, t=answer + [ord("x")] * (retry["max"] - len(answer)))
+        self.finish(conn, eos=False)
 
         events = frames(response)
         chunks = [e for e in events if isinstance(e, dict)]
-        content = "".join(e["choices"][0]["delta"].get("content", "") for e in chunks)
+        content = "".join((e["choices"][0]["delta"].get("content") or "") for e in chunks)
         self.assertEqual(json.loads(content), {"answer": 42})
         self.assertEqual(chunks[-1]["timings"]["json_schema"], "retry")
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 36)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
         self.assertEqual(events[-1], b"[DONE]")
+
+    def test_schema_suppresses_calls_on_both_attempts(self):
+        schema = {"type": "object", "properties": {"answer": {"type": "integer"}},
+                  "required": ["answer"]}
+        response_format = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                client = self.request(stream=streaming, tool_choice="none",
+                                      response_format=response_format, max_tokens=160)
+                if streaming:
+                    response = self.resources.enter_context(client.getresponse())
+                conn, _ = self.engine()
+                self.tool(conn, {"patch": "first"})
+                engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":"bad"}'])
+                self.finish(conn)
+                conn, _ = self.engine()
+                self.tool(conn, {"patch": "retry"})
+                engine_record(conn, t=[self.ink.T_TEXT, *b'{"answer":42}'])
+                self.finish(conn)
+                if streaming:
+                    events = frames(response)
+                    self.assertEqual(tool_deltas(events), [])
+                    chunks = [e for e in events if isinstance(e, dict)]
+                    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                    content = "".join((e["choices"][0]["delta"].get("content") or "") for e in chunks)
+                else:
+                    with client.getresponse() as response:
+                        choice = json.load(response)["choices"][0]
+                    self.assertEqual(choice["finish_reason"], "stop")
+                    self.assertNotIn("tool_calls", choice["message"])
+                    content = choice["message"]["content"]
+                self.assertEqual(json.loads(content), {"answer": 42})
+
+    def test_schema_coerces_without_retry_at_token_limit(self):
+        schema = {"type": "object", "properties": {"answer": {"type": "integer"}},
+                  "required": ["answer"]}
+        response_format = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
+        wrong = [self.ink.T_TEXT, *b'{"answer":"42"}']
+        response = self.resources.enter_context(
+            self.request(response_format=response_format, tool_choice="none", max_tokens=len(wrong)).getresponse())
+        conn, _ = self.engine()
+        engine_record(conn, t=wrong)
+        self.finish(conn, eos=False)
+
+        events = frames(response)
+        self.assertEqual(events[-1], b"[DONE]")
+        self.assertEqual(events[-2]["usage"]["completion_tokens"], len(wrong))
+        self.assertEqual(events[-2]["timings"]["json_schema"], "coerced")
+        self.assertEqual(json.loads(events[-3]["choices"][0]["delta"]["content"]), {"answer": 42})
 
     def test_streaming_reserves_answer_tokens_under_max_completion_tokens(self):
         self.ink.BUDGET_IDS.append(ord("!"))
