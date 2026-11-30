@@ -27,6 +27,14 @@ python3 engine-inkling2/tools/conversation_check.py http://127.0.0.1:8080
 python3 engine-inkling2/tools/multi_bench.py http://127.0.0.1:8080 1,2,4   # with INK2_MULTI: speed at once, alone = together
 ```
 
+Streaming responses send SSE comments after 15 seconds without output, including while queued or reading the prompt.
+Set `INK2_STREAM_TOOL_ARGUMENTS=1` on the server to enable incremental arguments for declared functions in the standard
+Inkling tool format. The default sends whole tool calls. Streaming clients can close their write side and keep reading SSE.
+For non-streaming requests, the server treats a client write-side close as cancellation so it can release queued or active
+work before sending the JSON reply. Rebuild `ink2_v1` or `ink2_1c` to enable native cancellation checks before queued socket
+requests start and between prefill chunks. The experimental `ink2_tpb` and `ink2_pp` builds lack those native checks.
+Run `python3 engine-inkling2/tools/stream_check.py` to verify the HTTP protocol and disconnect handling with a simulated engine.
+
 | Path | What |
 |---|---|
 | `src/ink2_v1.cu` | the engine: loading and splitting, the writing path, the reading path (2,048-token chunks), drafts, checkpoints and parked conversations, the socket server; since 24 Nov the one-card code (`src-1c/`) built for two cards with p38-p41 (the reading exchange's buffers on each card's NUMA node, `INK2_NUMA`); since 26 Nov also `build/ink2_1c` (`-DINK2_NC=1`), with p63 (one card: cache slots in the reading path's buffers, `INK2_1C_SHARE`) |

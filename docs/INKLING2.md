@@ -392,7 +392,9 @@ Two fixes in `serve/ink2_server.py`, both asked for in issue #22:
 2. The server holds the answer's text back (also when streaming), takes the JSON value out of it (code fences and words
    around it are dropped) and checks it against the schema. The check covers `type`, `required`, `properties`,
    `additionalProperties` (off by default with `strict`), `items`, `enum`, `const`, `anyOf` and `oneOf`.
-3. A wrong answer gets one more turn: the model sees what was wrong and writes the JSON again.
+3. A wrong answer can get one more turn using the remaining request token budget. The model sees what was wrong and
+   writes the JSON again. Completion token usage includes both attempts when a retry runs. Tool calls generated during
+   either attempt are suppressed.
 4. If it is still wrong, the server drops undeclared keys and casts values where the schema's type allows it ("14" to 14,
    5000 to "5000", "true" to true).
 5. The client gets the JSON alone. `timings.json_schema` says how it went: `ok`, `retry`, `coerced` or `invalid` (sent as
