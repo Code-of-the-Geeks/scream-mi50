@@ -226,7 +226,7 @@ block's scales apply. `setup.sh --model q4_k_xl` downloads it with ISTA-DASLab's
 - **96 GB of RAM** at least. The profiles use the 64 GB mode's switches to fit at all: with every expert pinned (73 GiB),
   9 GiB of page cache were left for the 28.8 GB lookup table and a 36k read ran at 146 tok/s. With the table read
   through the page cache and only the experts the cards may give up kept in RAM (`FNX_EXPERT_DYN_GIB=18.430`; 18 until
-  18 Nov and in the benchmark runs), RAM holds 70.5 GiB of experts and 10 GiB stayed available at the lowest in the
+  18 Nov and in the benchmark runs; 20.16 since 30 Nov, [below](#faster-writing-for-ud-q4_k_xl-30-nov)), RAM holds 70.5 GiB of experts and 10 GiB stayed available at the lowest in the
   benchmark runs. The first long read after a load waits for the disk (795 tok/s at 38,862 tokens); later ones find more
   of the table in the page cache (about 930).
 - **Q4_0 draft experts** (`FNX_MTP_EXPERTS=q4_0`, since 13 Nov 2026): the MTP draft layer's experts made from Qwen's BF16
@@ -316,6 +316,64 @@ block's scales apply. `setup.sh --model q4_k_xl` downloads it with ISTA-DASLab's
 - **Pictures** work with the same projector; the encoder reads the vocabulary from the first part.
 - **The same bits as our production:** see "Our numbers". The kernels compute in FP16 like the IQ3_S ones, so against
   other engines the answers are close, not identical.
+
+## Faster writing for UD-Q4_K_XL (30 Nov)
+
+Since 30 Nov 2026 the two UD-Q4_K_XL templates (512k and 256k) set three things the build before did not have. All
+three only change where experts sit and how a kernel reads its data, so the answers are the same bits:
+
+- **`FNX_CLOCK_K=3`**, the expert cache's CLOCK with a count. Each slot counts its uses up to 3, and the hand that
+  looks for a free slot takes one off each slot it passes. An expert used in many windows survives a few passes of the
+  hand instead of one.
+- **`FNX_EXPERT_DYN_GIB=20.16` beside `FNX_EXPERT_RAM_GIB=51.571`** (18.430 and 52.071 before): every expert on the
+  cards takes part in the cache, none stays there for good. That is 603 slots more a card for the cache. The price is
+  1.2 GiB more page-locked RAM for their copies.
+- **`FNX_QSA_STAGE=1`**: in windows of up to 4 rows the attention selection's scores come from a kernel that stages the
+  blocks' keys in shared memory and reads each once for all the window's rows, with the same sums in the same order.
+  Its cost grows with the context, so it helps deep in a chat.
+
+The two cache changes came from a replay of our production's decode trace through a copy of the cache's logic. The
+copy counts the engine's own copies to 0.01 a layer-window. In it, K 3 made 5.5 % fewer copies than plain CLOCK (LRU
+4.9 %), and 10 % more slots made about 12 % fewer.
+
+The final round was `fnkoncna` on 30 Nov, at 185 W a card. It used the 512k profile with a 10,000 MiB conversation
+cache. The new build (K) and the one before (P) ran in turn, K P K P, each on a fresh load, and the numbers are the
+mean of the two runs:
+
+| Test | Before (P) | After (K) | Change |
+|---|---:|---:|---:|
+| Code edit (Python, 1,388 tokens, 3 runs each) | 61.5 | **67.6** | +9.9 % |
+| Text edit (Markdown, 1,228 tokens) | 64.6 | **71.5** | +10.6 % |
+| Writing 700 tokens after a 39k read | 50.8 | **52.9** | +4.1 % |
+| ... after 134k | 45.8 | **48.9** | +6.8 % |
+| ... after 284k | 41.8 | **45.1** | +8.0 % |
+| ... after 510k | 34.2 | **37.9** | +10.8 % |
+| Fresh writing | 54.7 | 55.5 | +1.4 % |
+| Reading 36k / 510k tokens (tok/s) | 963 / 806 | 958 / 803 | the same |
+
+- **Same answers:** the first-token logits of 23 requests were the same (KL 0) in all four runs.
+- **Fresh writing** varies from prompt to prompt: the two pairs gave −2.3 % (K's first run was the round's first
+  load) and +5.0 %. At 125 W the same settings gave +4.5–6 %.
+- **Edits** were steady to ±0.3 tok/s within a side.
+- **RAM:** the least available RAM at 510k was 11.2–12.1 GiB with K and 12.5 GiB with P.
+- **QSA_STAGE on its own** (card 0, `FNX_PROF=1`): the selection's time a window at 134k / 284k / 505k tokens fell from
+  1.63 / 2.60 / 4.28 to 1.38 / 2.03 / 3.05 ms.
+
+Our production has run these three changes since 30 Nov, on the engine of 18 Nov (`f28228d1` -> `ab1fe1e2`). A
+`build.sh` build of this repository with them gave the same first-token logits as that engine (KL 0).
+
+**Turning it off.** Remove `FNX_CLOCK_K` and `FNX_QSA_STAGE` from the profile and set 18.430 and 52.071 back; the engine
+then does what it did before, decision for decision. `fill_profile.py` writes the old settings for every mode that was
+not measured with the new ones: the 64 GB and 32 GB modes, the Coder mask, the fast profile, `--cpu-experts`,
+`--pictures-gpu` and any `--route-prior` above 0. With λ above 0, which experts sit on the cards also changes which
+experts are picked.
+
+**Tried and left out:**
+- **DFlash 2 drafts for UD-Q4_K_XL.** Every drafted row brings its own missing experts. Our measured cost of a window of
+  1-5 rows (25.5 / 34.8 / 43.6 / 53.5 / 73.2 ms) caps even a perfect drafter at about 72 tok/s at 4 rows, so it cannot
+  beat the MTP layer here.
+- **`FNX_NUMA_RING`**, each card's exchange buffers on its own CPU's memory: no measurable gain (docs/SWITCHES.md).
+- **Refilling a read's lent slots** (`FNX_PF_REFILL`): 0.2 % fewer copies.
 
 ## Coder
 

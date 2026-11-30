@@ -22,6 +22,7 @@
 #include "engine_impl.hpp"
 #endif
 #include "owned.hpp"
+#include "numa_ring.hpp"   // numa_ring_patch.py
 
 namespace fnx {
 
@@ -88,6 +89,7 @@ template <typename T> T* halloc(size_t n) {
 // (the exchange buffers between the cards); released by ~Engine
 template <typename T> T* hxalloc(size_t n) {
     void* p = nullptr;
+    RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) {
         cudaGetLastError();
