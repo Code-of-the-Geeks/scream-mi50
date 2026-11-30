@@ -220,6 +220,7 @@ class Streaming(unittest.TestCase):
         self.assertEqual(conn.recv(1), b"")
 
     def test_repeated_call_from_history_stays_buffered_and_is_dropped(self):
+        self.ink.LOOP_BAN = 0   # the engine's "ban" not used: the call written again is dropped
         history = []
         for i in range(self.ink.LOOP_TURNS):
             history += [
@@ -234,6 +235,31 @@ class Streaming(unittest.TestCase):
         events = frames(response)
         self.assertEqual(tool_deltas(events), [])
         self.assertEqual(events[-2]["timings"]["loop_dropped"], 1)
+        self.assertEqual(events[-1], b"[DONE]")
+
+    def test_repeated_call_from_history_is_banned_where_it_starts(self):
+        history = []
+        for i in range(self.ink.LOOP_TURNS):
+            history += [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "edit", "arguments": '{"patch":"same"}'}}]},
+                {"role": "tool", "tool_call_id": f"call_{i}", "content": "same result"},
+            ]
+        self.ink.tokenize = lambda _: [1, 2]
+        response = self.resources.enter_context(self.request(messages=history).getresponse())
+        conn, first = self.engine()
+        self.assertEqual((first["temp_milli"], first["minp_milli"], first["seed"]), (1000, 0, self.ink.LOOP_SEED))
+        self.tool(conn, {"patch": "same"})   # written in full: taken back to the token after <|message_model|>
+        again, request = self.engine()
+        self.assertEqual(request["ban"], [self.ink.T_TOOL])
+        self.assertEqual(request["tokens"][-1], self.ink.T_MODEL)
+        engine_record(again, t=[self.ink.T_TEXT, *b"ok", self.ink.T_END])
+        self.finish(again)
+        events = frames(response)
+        self.assertEqual(tool_deltas(events), [])
+        content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if isinstance(e, dict) and "choices" in e)
+        self.assertEqual(content, "ok")
+        self.assertEqual(events[-2]["timings"]["loop_bans"], 1)
+        self.assertEqual(events[-2]["timings"]["loop_dropped"], 0)
         self.assertEqual(events[-1], b"[DONE]")
 
     def test_heartbeat_in_queue_and_prefill_then_cancel(self):
