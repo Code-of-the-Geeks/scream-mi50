@@ -3852,6 +3852,7 @@ static std::vector<int> ngram_draft(const std::vector<int>& h, int D, int* len =
 }
 // p15: on_out(new tokens) after each step when given (the server streams them); false stops the generation (the client left)
 static bool g_lhall = false;   // p22b (tests): hash the logits of every step
+static std::vector<int> g_ban;   // p79: the request's "ban": what the reply's first token may not be
 static unsigned long long fnv_row(unsigned long long h, const float* row) {
     const unsigned* w = (const unsigned*) row;
     for (int i = 0; i < NVU; ++i) h = (h ^ w[i]) * 1099511628211ULL;
@@ -3960,6 +3961,8 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         g.lh = h;
     }
     const double t1 = now_s();
+    for (int b : g_ban)   // p79: the server's bans on the reply's first token (after the row's hash)
+        if (b >= 0 && b < NVU) e.h_logits[b] = -INFINITY;
     int next = e.row_raw ? e.sample_row(e.h_logits, e.n_past) : Engine::argmax(e.h_logits);   // p76: the reading path's raw row
     e.want_logits = !e.dev_amax || g_lhall;   // p47
     auto ends = [&](int t) { return t == eos || std::find(stop.begin(), stop.end(), t) != stop.end(); };
@@ -4135,6 +4138,8 @@ static int serve(Engine& e, const std::string& path, int eos) {
                 while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
             }
             g_lhall = json_int(req, "lhall", 0) != 0;
+            g_ban.clear();   // p79
+            for (long long x : json_ints(req, "ban")) g_ban.push_back((int) x);
             {   // p36: sampling (temp_milli 0 = greedy)
                 const long long tm = json_int(req, "temp_milli", 0);
                 e.s_invT = tm > 0 ? 1000.0f / (float) tm : 0.0f;

@@ -1438,7 +1438,17 @@ model):
 - `tools/stream_check.py` has a test for the ban.
 - In `INK2_MULTI` builds the loop's step stays greedy (`run.sh` sets `INK2_LOOP_RESAMPLE=0`: no sampler in `ink2_tpb` and
   `ink2_pp`).
-- The engine side of `ban` follows in its own commit once it is checked bit for bit on the cards.
+- The engine side of `ban` (1 Dec) is in `src/ink2_v1.cu`, so in `build/ink2_v1` and `build/ink2_1c`.
+  - The banned ids go to -inf in the read's last row just before the first token is picked (argmax, or p76's sampler). The
+    row's hash is taken before that, and no kernel changes.
+  - On the cards (125 W): the card code is the same as before (the same SASS). The 56 greedy prompts give p74's tokens bit
+    for bit, 56/56.
+  - A banned first token is never written, greedy or sampled. Sampled replies repeat, and with drafts they equal those
+    without.
+  - Through the server, A/B against the previous one: 5/5 short requests and 3 real agent steps (42-55k tokens) give the same
+    replies.
+  - `ink2_tpb` and `ink2_pp` read requests on their own path and have no `ban`. The server sees that and drops the call as
+    before.
 
 **How far a prompt is read (27 Nov).** The engine says nothing while it reads a prompt, so a chat app's progress line took
 the speed of the task before it (one showed "32 tok/s" and 8,308 s to go). While a prompt is read, `/slots` now gives
