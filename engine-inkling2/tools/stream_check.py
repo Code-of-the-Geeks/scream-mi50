@@ -247,7 +247,7 @@ class Streaming(unittest.TestCase):
         self.ink.tokenize = lambda _: [1, 2]
         response = self.resources.enter_context(self.request(messages=history).getresponse())
         conn, first = self.engine()
-        self.assertEqual((first["temp_milli"], first["minp_milli"], first["seed"]), (1000, 0, self.ink.LOOP_SEED))
+        self.assertEqual((first["temp_milli"], first["minp_milli"], first["seed"]), (1000, self.ink.LOOP_MINP, self.ink.LOOP_SEED))
         self.tool(conn, {"patch": "same"})   # written in full: taken back to the token after <|message_model|>
         again, request = self.engine()
         self.assertEqual(request["ban"], [self.ink.T_TOOL])

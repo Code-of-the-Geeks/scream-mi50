@@ -1395,9 +1395,13 @@ part with its own switch:
   steps (`INK2_LOOP_CYCLE_MAX`, 5).
   - With masked arguments, a progress note ("23/23") and a build after each edit were "loops" in the agent's database.
   - A result the client cleared (OpenCode's "[Old tool result content cleared]") never counts.
-- **The loop's step is sampled** (`INK2_LOOP_RESAMPLE`, 1): T 1.0, min-p 0, a fixed seed (`INK2_LOOP_SEED`, 20261130), with
-  the system message. Everything else stays greedy, and the same request gives the same reply.
+- **The loop's step is sampled** (`INK2_LOOP_RESAMPLE`, 1): T 1.0, min-p 0.05 (`INK2_LOOP_MINP`, 50 thousandths), a fixed
+  seed (`INK2_LOOP_SEED`, 20261130), with the system message. Everything else stays greedy, and the same request gives the
+  same reply.
   - The engine's sampler (p76) is exact with the drafter.
+  - Min-p 0 (the model card's setting) wrote stray tokens on the cards (1 Dec): another script in the middle of a word
+    (`-LiteralуткPath`, `priorityएक`), made-up JSON values (`"status": "zion"`). That happened in 3 of 4 sampled steps of two
+    real loops (15 such words). With min-p 0.05 there were none in the same 4 steps, and none wrote the looping call again.
   - With 2 the step is sampled first without the note. If it writes the loop's call again, it is written again with the
     note; the first try never reaches the client.
 - **Collapsed copies** (`INK2_LOOP_COLLAPSE`, 1).
@@ -1525,7 +1529,7 @@ request at that temperature / min-p), see [Sampling](#sampling-a-choice-greedy-b
 `INK2_JSON_SCHEMA` (1: `response_format` is honoured; 0 = ignored) and `INK2_ANSWER_RESERVE` (512: tokens kept for the
 answer at `max_tokens`; 0 = off), see [JSON by schema](#json-by-schema-and-an-answer-at-the-length-limit-p78-29-nov), and from
 30 Nov `INK2_LOOP_RESAMPLE` (1: the loop's step sampled at T 1.0 with the note; 2: without it first; 0 = greedy),
-`INK2_LOOP_SEED` (20261130), `INK2_LOOP_COLLAPSE` (1), `INK2_LOOP_SIG` (4; 0 = off), `INK2_LOOP_CYCLE_MAX` (5),
+`INK2_LOOP_SEED` (20261130), `INK2_LOOP_MINP` (50: min-p 0.05, from 1 Dec), `INK2_LOOP_COLLAPSE` (1), `INK2_LOOP_SIG` (4; 0 = off), `INK2_LOOP_CYCLE_MAX` (5),
 `INK2_THINK_ONCE` (1), `INK2_LOOP_BAN` (1; 0 = the call dropped as before), `INK2_LOOP_USER` (1) and `INK2_LOOP_USER_MSG`,
 `INK2_LOOP_LAST` (6; 0 = off), `INK2_LENIENT` (1) and `INK2_TOOL_ERROR` (0), see
 [Loops](#loops-in-the-reasoning-the-answer-or-a-tool-call).

@@ -1371,6 +1371,8 @@ class ClientDisconnected(Exception):
 # the prompt make the next copy likelier (DITTO; DeLoop, Feedback That Backfires: one line instead of the copies, never nothing)
 LOOP_RESAMPLE = int(os.environ.get("INK2_LOOP_RESAMPLE", "1"))   # 0 greedy; 1 the loop's step sampled, with the note; 2 sampled
 LOOP_SEED = int(os.environ.get("INK2_LOOP_SEED", "20261130"))     # without the note first, the note when the looping call comes
+LOOP_MINP = int(os.environ.get("INK2_LOOP_MINP", "50"))   # min-p of the loop's step in thousandths (1 Dec): with nothing cut the
+#   model wrote stray tokens into calls (another script in the middle of a word, made-up JSON keys); 0.05 cuts that tail
 LOOP_COLLAPSE = int(os.environ.get("INK2_LOOP_COLLAPSE", "1"))   # repeated steps in the prompt: the first as it was, then a line
 LOOP_SIG = int(os.environ.get("INK2_LOOP_SIG", "4"))   # the same (tool, args, result) masked so many times in a turn (0: off)
 LOOP_CYCLE_MAX = int(os.environ.get("INK2_LOOP_CYCLE_MAX", "5"))   # cycles of 2 .. so many steps (p67: 2-3, exact)
@@ -2137,8 +2139,8 @@ class H(BaseHTTPRequestHandler):
         mx = max(1, min(mx or A.ctx, A.ctx - len(ids) - 1))
         req = {"stop": [EOS], "mtp": mtp, "lookup": lookup, **img_req, **sampling_of(body),
                "ckpt": [x for x in starts if x < n_ids - 8][-4096:]}
-        if loop and LOOP_RESAMPLE:   # the loop's step sampled as the model is meant to be (T 1.0, no cut), a fixed seed
-            req.update(temp_milli=1000, minp_milli=0, seed=LOOP_SEED)
+        if loop and LOOP_RESAMPLE:   # the loop's step sampled at T 1.0 with min-p LOOP_MINP, a fixed seed
+            req.update(temp_milli=1000, minp_milli=LOOP_MINP, seed=LOOP_SEED)
             extra.append("sampled" + (" without the note first" if LOOP_RESAMPLE == 2 else ""))
         if loop:   # a call taken back or dropped must not have streamed its arguments
             stream_names.difference_update(name for name, _ in loop[1])
