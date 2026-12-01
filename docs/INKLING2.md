@@ -1421,8 +1421,11 @@ part with its own switch:
     the rest of the step. Others saw the model reopen its reasoning right after a forced close.
 - **A user message when the note did not help** (`INK2_LOOP_USER`, 1): "Potential loop detected: …" (as gemini-cli does),
   after the system message.
-- **The last resort** (`INK2_LOOP_LAST`, 6): after 6 equal steps back to back, or 3 rounds of a cycle, the step goes without
-  tools. Every token that would start a call is banned, and the note tells the model to answer.
+- **The last resort** (`INK2_LOOP_LAST`, 0 = off; e.g. 6): after so many equal steps back to back, or 3 rounds of a cycle,
+  the step goes without tools. Every token that would start a call is banned, and the note tells the model to answer.
+  - Off since 1 Dec. On a real loop of 10 copies the model was about to write the edit it needed. The step without tools
+    banned its calls (14 times at min-p 0, twice at 0.05) and both times ended in text without a call, so the agent
+    stopped. Without it (the looping call still banned) the model wrote another call and went on.
 - **Calls in other forms** (`INK2_LENIENT`, 1), after Basalt's rules:
   - a call left open by the next block, or without its `<|end_message|>`, when its JSON is whole;
   - `"arguments"` in place of `"args"`;
@@ -1531,7 +1534,7 @@ answer at `max_tokens`; 0 = off), see [JSON by schema](#json-by-schema-and-an-an
 30 Nov `INK2_LOOP_RESAMPLE` (1: the loop's step sampled at T 1.0 with the note; 2: without it first; 0 = greedy),
 `INK2_LOOP_SEED` (20261130), `INK2_LOOP_MINP` (50: min-p 0.05, from 1 Dec), `INK2_LOOP_COLLAPSE` (1), `INK2_LOOP_SIG` (4; 0 = off), `INK2_LOOP_CYCLE_MAX` (5),
 `INK2_THINK_ONCE` (1), `INK2_LOOP_BAN` (1; 0 = the call dropped as before), `INK2_LOOP_USER` (1) and `INK2_LOOP_USER_MSG`,
-`INK2_LOOP_LAST` (6; 0 = off), `INK2_LENIENT` (1) and `INK2_TOOL_ERROR` (0), see
+`INK2_LOOP_LAST` (0 = off since 1 Dec; e.g. 6), `INK2_LENIENT` (1) and `INK2_TOOL_ERROR` (0), see
 [Loops](#loops-in-the-reasoning-the-answer-or-a-tool-call).
 Engine flags: `--model`, `--mtp`, `--draft-vocab`, `--ctx`,
 `--serve SOCK`, or `--tokens FILE [--gen N] [--logits F] [--logits-all F] [--dump DIR]` for tests (`--logits-all`: every row of the last window).
