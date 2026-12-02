@@ -128,6 +128,11 @@ cache), `llamacpp:prompt_seconds_total`, `llamacpp:prompt_tokens_cached_total` (
 `llamacpp:n_drafted_accepted_total`, and the gauge `llamacpp:requests_processing`.
 `GET /slots` gives `id_task`, the request's number (24 Nov), so a client that watches the slot tells back-to-back requests
 apart (without it, our node counted 5-8 short requests in a row as one request of 12-18 s).
+`GET /watch` (2 Dec) is for a monitor on the same machine: the last 4 requests, each with the messages it got after the last
+answer (a system message by its length only) and everything the engine wrote for it, token by token, as it comes
+(`?id=N&od=C` goes on with request N from character C). It answers only 127.0.0.1 / ::1 and no request that carries a proxy's
+`Forwarded`, `X-Forwarded-For` or `X-Real-IP` header; anyone else gets the 404. Replies and the tokens sent to the engine are
+the same with it (16 cases on a fake engine, with and without streaming).
 Checked from a clean clone of this branch on our machine (22 Nov, CUDA 12.4, `HOST_CXX=g++-13`): `build.sh` in 3.5 min
 (llama.cpp downloaded and built anew), `setup.sh`, then for each option `run.sh`, `tools/picture_check.py` and `tools/bench.py`;
 in the morning with the pictures and the 512k option, at noon again with p19's faster reading (the same clone, `build.sh`
