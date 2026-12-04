@@ -5,6 +5,23 @@
 #pragma once
 #include <cfloat>
 
+#if FNX_Q35
+// Qwen4-35B-A3B has 8 query heads a KV head; these kernels are laid out for Flash-Next's 12 (pa_head's slots of 6), so a q35 build
+// keeps the generic attention kernels (kernels.cu's window attention, attn_prompt.cuh's tiles): both switches read off
+namespace fnx {
+bool p100_attn_dec_on() { return false; }
+size_t p100_attn_dec_floats(int) { return 0; }
+void p100_attn_window(const float*, const uint16_t*, const uint16_t*, const KvPages&, const int*, const int*, const int*, int, int, float*, float*, void*) {
+    throw std::runtime_error("p100 attention: laid out for 12 query heads a KV head, not Qwen4-35B's 8");
+}
+bool p100_attn_on() { return false; }
+size_t p100_attn_scratch_floats() { return 0; }
+void p100_attn_prompt(const float*, const uint16_t*, const uint16_t*, const KvPages&, const int*, const int*, const int*, int, int, int, int, float*, float*, void*) {
+    throw std::runtime_error("p100 attention: laid out for 12 query heads a KV head, not Qwen4-35B's 8");
+}
+}  // namespace fnx
+#else
+
 namespace fnx {
 namespace {
 
@@ -456,3 +473,4 @@ void p100_attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, c
 }
 
 }  // namespace fnx
+#endif  // FNX_Q35
