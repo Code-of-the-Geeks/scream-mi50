@@ -772,7 +772,14 @@ struct Up {
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr, const char* perm = nullptr,
                    const char** perm_at = nullptr) {
-        const TypeInfo ti = block32(t);
+        // b0, b1 count 32-value blocks; a type of 256-value super-blocks (Qwen4-35B's Q5_K and Q6_K down experts: a card's 256 of the
+        // 512 ff columns are one super-block) is sliced by whole super-blocks, so the range must fall on them
+        const TypeInfo tb = type_info(t.type);
+        if (tb.block != 32 && (tb.block % 32 || (b0 * 32) % tb.block || (b1 * 32) % tb.block))
+            throw std::runtime_error(t.name + ": columns [" + std::to_string(b0 * 32) + ", " + std::to_string(b1 * 32) + ") do not fall on its " +
+                                     std::to_string(tb.block) + "-value blocks");
+        if (tb.block != 32) b0 = b0 * 32 / tb.block, b1 = b1 * 32 / tb.block;
+        const TypeInfo ti = tb;
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -1530,7 +1537,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS, T_IQ1_M,
+    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q6_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS, T_IQ1_M,
                            T_NVFP4};   // NVFP4: Edge0's latent experts (edge0_patch.py)
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
