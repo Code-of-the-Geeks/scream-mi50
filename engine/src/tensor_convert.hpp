@@ -384,6 +384,30 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     t.offset = 0;
 }
 
+// Q6_K (ql[128], qh[64], int8 scales[16], f16 d: 210 bytes a 256 values) as two halves of 128 values, [ql 64 | qh 32 | scales 8 | d 2] =
+// 106 bytes each: half h takes ql[64 h ..], qh[32 h ..], scales[8 h ..] and the block's d. Lossless (the same bytes, d twice); the P100
+// expert kernels stage a half (8 units of 16 bytes) where a whole block (14 units, 2-byte aligned) would pass Pascal's 48 KB
+inline void repack_q6_k_halves(Tensor& t, std::vector<uint8_t>& out) {
+    if (t.ne[0] % 256) throw std::runtime_error(t.name + ": rows are not a whole number of Q6_K blocks");
+    const size_t nb = t.nbytes / 210;
+    out.resize(nb * 212);
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* in = t.data + b * 210;
+        for (int h = 0; h < 2; ++h) {
+            uint8_t* o = out.data() + b * 212 + (size_t) h * 106;
+            std::memcpy(o, in + 64 * h, 64);
+            std::memcpy(o + 64, in + 128 + 32 * h, 32);
+            std::memcpy(o + 96, in + 192 + 8 * h, 8);
+            std::memcpy(o + 104, in + 208, 2);
+        }
+    }
+    t.type = T_Q6_KH;
+    t.data = out.data();
+    t.nbytes = out.size();
+    t.shard = -1;
+    t.offset = 0;
+}
+
 // Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two
 // Q4_0 blocks (32 values in 18 bytes: f16 d, nibble i of the low half = value i, of the high half = value i + 16, meaning (nibble - 8) * d).
 // Lossless: nibble = code + 7 gives (code + 7 - 8) * d, the same product. The engine's Q4_0 kernels then read it (the draft layer's

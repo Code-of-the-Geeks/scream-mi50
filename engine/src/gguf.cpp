@@ -44,7 +44,8 @@ TypeInfo type_info(uint32_t t) {
         case T_Q2_0: return {64, 18};
         case T_I8: return {1, 1};
         case T_I32: return {1, 4};
-        case T_NVFP4: return {64, 36};   // edge0_patch.py: 4 UE4M3 scales (one a 16 values), 32 bytes of e2m1 codes
+        case T_NVFP4: return {64, 36};
+        case T_Q6_KH: return {128, 106};   // a Q6_K half block (conv::repack_q6_k_halves)   // edge0_patch.py: 4 UE4M3 scales (one a 16 values), 32 bytes of e2m1 codes
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
@@ -185,11 +186,13 @@ void Gguf::convert_small_tensors() {
         if (has(a + ".nextn_predict_layers") && i(a + ".nextn_predict_layers") > 0)
             draft = "blk." + std::to_string(i(a + ".block_count") - i(a + ".nextn_predict_layers")) + ".";
     }
-    // FNX_Q6K_Q8 (Qwen4-35B-A3B, default 1 until the P100 expert kernels read Q6_K): the routed experts in Q6_K (its down experts of
-    // layers 16-39) as Q8_0, which every expert path reads. Not exact: Q8_0's one scale a 32 values cannot hold two Q6_K groups'
-    // scales, so each value moves by up to half a Q8_0 step (a quarter of the Q6_K step at most), and the bytes grow by 30 %
+    // Qwen4-35B-A3B's routed experts in Q6_K (its down experts of layers 16-39): by default repacked as half blocks (T_Q6_KH, the
+    // same values, conv::repack_q6_k_halves), which the P100 expert kernels read. FNX_Q6K_Q8=1: as Q8_0 instead, which every expert
+    // path reads. Not exact: Q8_0's one scale a 32 values cannot hold two Q6_K groups' scales, so each value moves by up to half a Q8_0
+    // step (a quarter of the Q6_K step at most), and the bytes grow by 30 %
     const char* q6e = std::getenv("FNX_Q6K_Q8");
-    const bool q6_q8 = merged_ > 0 && (!q6e || std::atoi(q6e) != 0);
+    const bool q6_q8 = merged_ > 0 && q6e && std::atoi(q6e) != 0;
+    int q6h = 0;
     int q6n = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
@@ -201,10 +204,10 @@ void Gguf::convert_small_tensors() {
             ++converted_;
             continue;
         }
-        if (q6_q8 && t.type == T_Q6_K && t.name.find("_exps.") != std::string::npos) {
+        if (merged_ > 0 && t.type == T_Q6_K && t.name.find("_exps.") != std::string::npos) {
             owned_.emplace_back();
-            conv::convert(t, T_Q8_0, owned_.back());
-            ++q6n;
+            if (q6_q8) conv::convert(t, T_Q8_0, owned_.back()), ++q6n;
+            else conv::repack_q6_k_halves(t, owned_.back()), ++q6h;
             continue;
         }
         const uint32_t want = conv::wanted_type(t.name, draft);
@@ -215,6 +218,7 @@ void Gguf::convert_small_tensors() {
     }
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
     if (q6n) std::fprintf(stderr, "gguf: FNX_Q6K_Q8: %d Q6_K expert tensors read as Q8_0 (not exact)\n", q6n);
+    if (q6h) std::fprintf(stderr, "gguf: %d Q6_K expert tensors repacked as half blocks (the same values)\n", q6h);
 }
 
 // ---- FNX_LATENT (edge0_patch.py): Edge0-145B's latent MoE (VODNIK-edge0.md). The skeleton GGUF holds every tensor but the routed
