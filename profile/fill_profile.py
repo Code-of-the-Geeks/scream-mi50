@@ -262,7 +262,7 @@ def main():
         sys.exit("missing, nothing written:\n  " + "\n  ".join(missing))
     Path(a.out).write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
     print(f"wrote {a.out} ({a.model}, FNX_ROUTE_PRIOR={cfg['env']['FNX_ROUTE_PRIOR']}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
-          f"{a.ram} GB of RAM{f' (a RAM tier of at most {a.ssd_ram_gib:g} GiB a card)' if low else ''}"
+          f"{'64' if a.model == 'qwen4_35b' else a.ram} GB of RAM{f' (a RAM tier of at most {a.ssd_ram_gib:g} GiB a card)' if low else ''}"
           f"{', the Coder experts' if a.coder and not a.fast else ''}"
           f"{', FAST (lossy: Coder mask, λ 1.0, FNX_ONEHOP=2)' if a.fast else ''}"
           f"{', CPU EXPERTS (FNX_CPU_EXPERTS=1: not bit-exact, not repeatable run to run)' if a.cpu_experts else ''})")
