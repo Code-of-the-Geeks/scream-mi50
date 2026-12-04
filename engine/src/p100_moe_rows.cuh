@@ -397,6 +397,24 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
             return;
         }
     }
+    // FNX_ROWS_G1=4 or 8 (Qwen4-35B, 4 Dec 2026): phases 0 and 1 in blocks of 128 threads with the lanes a row chosen by its length: a long
+    // row (K >= 1024, gate|up) takes G1 lanes, a row of one group (K <= 256: Qwen4-35B's K-quant down, a card's 256 of 512 values) one.
+    // By type alone (kRowG) a Q5_K down row took 2 lanes of which one had nothing, and the gate|up launch had ~32 blocks for 56 SMs.
+    // Tables (IQ types) keep their launch: these instantiations are for the table-free types
+    static const int g1 = [] {
+        const char* e = std::getenv("FNX_ROWS_G1");
+        const int v = e ? std::atoi(e) : 0;
+        if (v != 0 && v != 4 && v != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
+        return v;
+    }();
+    if constexpr (TabU<TY>::n == 0) {
+        if (g1 && a.phase != 2) {
+            if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
+            else if (a.K < 1024 || g1 == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s);
+            else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s);
+            return;
+        }
+    }
     const int bt = a.phase == 2 ? bt2 : bt1;
     if (bt == 64) rows_launch_bt<TY, 64>(a, T, njobs_cap, s);
     else if (bt == 128) rows_launch_bt<TY, 128>(a, T, njobs_cap, s);
