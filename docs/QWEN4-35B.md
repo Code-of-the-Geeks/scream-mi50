@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on two Tesla P100
 
-> ⚠️ **Measured on one machine only** (branch `qwen4-35b`). The model came out on 4 Dec 2026 and this port was written
+> ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
 > the same day. Nobody else has run it yet, and reports are welcome.
 
 Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
@@ -77,7 +77,7 @@ You need Linux, two Tesla P100 16 GB, **64 GB of RAM** (the engine holds about 4
 about 40 GB of disk.
 
 ```bash
-git clone -b qwen4-35b https://github.com/Megla123/Scream-P100.git && cd Scream-P100
+git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
 MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
 bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
 bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1, loaded in about a minute
