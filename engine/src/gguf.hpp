@@ -87,7 +87,9 @@ private:
     std::set<std::string> keys_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;
+    int merged_ = 0;     // merged tensors read as their two parts (split_merged_tensors)
     void load_shard(const std::string& path, bool meta);
+    void split_merged_tensors();
     void convert_small_tensors();
     // FNX_LATENT (edge0_patch.py): the files of Edge0's latent MoE as tensors of this file (see gguf.cpp)
     bool latent_ = false;

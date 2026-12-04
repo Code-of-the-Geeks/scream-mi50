@@ -15,7 +15,7 @@
 namespace {
 
 // 56 equal rectangles, one per SM of a P100: H_NS slices (H_SL: the widest) x H_RG row groups; group 1 has the inject rows too, a warp of its own
-constexpr int H_SL = 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = 160;
+constexpr int H_SL = 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = LR / 2;   // Flash-Next 160 (as before), Qwen4-35B 128
 constexpr int H_ROWS = LR + HC, H_RG = 2;
 constexpr int H_TPRD = 4, H_DT = ((H_ROWS - H_R0) * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
 static_assert(H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");

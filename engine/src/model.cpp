@@ -1343,6 +1343,80 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
+#if FNX_Q35
+// Qwen4-35B-A3B's draft layer is the GGUF's own, blk.NL with the newer converter's names (llama.cpp's qwen4exp build_mtp): the
+// layer Flash-Next's MTP files hold, read from the mapping. The Gguf has made its projections Q8_0 and its norms and inject rows
+// F32 (convert_small_tensors). nextn.eh_proj is [fc_embedding | fc_hidden] by input columns: eh_proj([enorm(e) ; hnorm(h)_s])
+// per stream = fc_embedding enorm(e) + fc_hidden hnorm(h)_s, the sum mtp_ctl forms; hnorm is per stream (FNX_MTP_NORM_STREAMS=1),
+// nextn.hc_head_* is the final mixer
+void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
+    ck(cudaSetDevice(c.dev), "cudaSetDevice");
+    CardW sink;   // Up counts bytes into a CardW
+    sink.dev = c.dev;
+    mc.dev = c.dev;
+    Up up{sink, nullptr, &mc.allocs};
+    const std::string b = "blk." + std::to_string(NL) + ".";
+    auto T = [&](const std::string& n) -> const Tensor& { return m.g.t(b + n); };
+    std::vector<int> qrows_all, kvrows_all, woblocks;
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
+        for (int k = 0; k < HD / 32; ++k) woblocks.push_back(h * HD / 32 + k);
+    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
+    for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    LayerW& w = mc.L;
+    const char* hp[2] = {"hc_attn_", "hc_ffn_"};
+    for (int h = 0; h < 2; ++h) {
+        w.hc_norm[h] = up.f32(T(std::string(hp[h]) + "norm.weight"), D);
+        w.hc_down[h] = up.q8split(T(std::string(hp[h]) + "down.weight"));
+        w.hc_up[h] = up.q8split(T(std::string(hp[h]) + "up.weight"));
+        w.hc_inj[h] = up.bf16(T(std::string(hp[h]) + "inject.weight"));
+    }
+    {
+        const Tensor& gi = T("ffn_gate_inp.weight");
+        const Tensor& gs = T("ffn_gate_inp_shexp.weight");
+        if (gi.ne[1] != NEXP || gi.ne[0] != N || gs.ne[1] != 1)
+            throw std::runtime_error("mtp: " + gi.name + " / " + gs.name + " are not the " + std::to_string(NEXP) + " + 1 router rows of " + std::to_string(N));
+        w.router = up.bf16_cat(gi, gs, N);
+    }
+    w.wq = up.dense(up.rows(T("attn_q.weight"), qrows_all));
+    w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
+    w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
+    w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
+    w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
+    w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
+    {   // the indexer's queries then its key, one projection (the files' index_qk_proj)
+        const Tensor& iq = T("indexer.q_proj.weight");
+        const Tensor& ik = T("indexer.k_proj.weight");
+        if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
+            throw std::runtime_error("mtp: " + iq.name + " / " + ik.name + " are not the indexer's " + std::to_string(QSA_HEADS * QSA_KEY) +
+                                     " and " + std::to_string(QSA_KEY) + " rows of " + std::to_string(N));
+        w.idx_qk = up.dense(up.rows2(iq, range(0, QSA_HEADS * QSA_KEY), ik, range(0, QSA_KEY)));
+    }
+    w.idx_qn = up.f32(T("indexer.q_norm.weight"), QSA_KEY);
+    w.idx_kn = up.f32(T("indexer.k_norm.weight"), QSA_KEY);
+    w.gu_e = up.expert_rows2(T("ffn_gate_exps.weight"), T("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride);
+    w.down_e = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    w.sh_gu = up.dense(up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+    w.sh_down = up.dense(up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+    {
+        const Tensor& eh = T("nextn.eh_proj.weight");
+        if (eh.ne[0] != 2 * N || eh.ne[1] != N)
+            throw std::runtime_error("mtp: " + eh.name + " is " + std::to_string(eh.ne[0]) + " by " + std::to_string(eh.ne[1]) +
+                                     ", not [enorm(e) ; hnorm(h)] (" + std::to_string(2 * N) + ") to " + std::to_string(N));
+        mc.fc_emb = up.dense(up.cols(eh, range(0, N / 32)));
+        mc.fc_hid = up.dense(up.cols(eh, range(N / 32, 2 * N / 32)));
+    }
+    mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
+    mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
+    mc.mix_norm = up.f32(T("nextn.hc_head_norm.weight"), D);
+    mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
+    mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
+    std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+    for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+        if (!d->s.q) throw std::runtime_error("mtp: a projection of blk." + std::to_string(NL) + " is not Q8_0");
+}
+#endif
+
 }  // namespace
 
 #if FNX_27B
@@ -1418,7 +1492,11 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
+#if FNX_Q35
+    if (dir != "nextn") throw std::runtime_error("mtp: Qwen4-35B's draft layer is the GGUF's own: its directory is \"nextn\", not \"" + dir + "\"");
+#else
     const MtpFiles files(dir);
+#endif
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
@@ -1429,7 +1507,13 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
-            try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            try {
+#if FNX_Q35
+                load_mtp_card_gguf(m, m.cards[c], vocab, cards[c]);
+#else
+                load_mtp_card(m, files, m.cards[c], vocab, cards[c]);
+#endif
+            } catch (const std::exception& e) { errs[c] = e.what(); }
         });
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
@@ -1492,14 +1576,21 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+#if FNX_Q35
+    // block_count holds the draft (nextn) layer too
+    if (g.i(p + "block_count") != NL + 1 || !g.has(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
+        g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
+#else
+    if (g.i(p + "block_count") != NL ||
+#endif
+        g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+        throw std::runtime_error(FNX_Q35 ? "q35: this GGUF's geometry is not Qwen4-35B-A3B's" : "fnx: this GGUF's geometry is not Flash-Next's");
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
