@@ -25,14 +25,16 @@ the test set of our Flash-Next builds, through the OpenAI API with the profile `
 - code edits in a Python and a Markdown file;
 - a 36,406-token read.
 
-| Test | **Qwen4-35B-A3B, ours** | llama.cpp `72a780e`, same cards (layer split) |
-|---|---|---|
-| Fresh writing (12 prompts) | **121.2** tok/s | 42.3 |
-| Edits, Python / Markdown | **230 / 241** | — |
-| Reading 36,406 tokens | **1,594** | 554 (15,917 tokens) |
-| Writing right after that read | **116** | 35.8 |
+| Test | **Qwen4-35B-A3B, ours (5 Dec)** | 4 Dec | llama.cpp `72a780e`, same cards (layer split) |
+|---|---|---|---|
+| Fresh writing (12 prompts) | **145.2** tok/s | 121.2 | 42.3 |
+| Edits, Python / Markdown | **272.0 / 284.5** | 230 / 241 | — |
+| Reading 36,406 tokens | **1,681** | 1,594 | 554 (15,917 tokens) |
+| Writing right after that read | **137.4** | 116 | 35.8 |
 
-At 185 W a card the same read takes 1,767 tok/s.
+5 Dec: Keoian's Q5_K prompt tiles (#30) and `FNX_FOLD_ALL` (#29), and the hc and expert row kernels of a contributor's patch
+set (`FNX_ROWS_W`); the code edits' answers are byte for byte those of 4 Dec. On 4 Dec's engine, at 185 W a card, the read
+took 1,767 tok/s.
 
 The other profile we measured (64k, nothing borrowed from the experts) wrote fresh answers at 122.4 and edits at
 231 / 242. For scale, on the same test set Inkling 2 Mini (`ink2`, 256k) does 81.4 / 170.6 / 167.6 and reads 37.6k tokens of
@@ -41,13 +43,13 @@ its own tokenizer at 796.
 **Deep in one conversation** (the profile's settings, 125 W). Each step adds to the same conversation, reads the new part
 and writes 200 tokens:
 
-| Conversation | Read (new part) | Writing at that depth |
-|---|---|---|
-| 30,282 tokens | 1,633 tok/s | 107.7 tok/s |
-| 137,446 | 1,543 | 103.4 |
-| 266,044 | 1,367 | 90.5 |
-| 529,364 | 1,136 | 84.2 |
-| 748,048 | 888 | 72.7 |
+| Conversation | Read (new part), 5 Dec | Writing at that depth, 5 Dec | 4 Dec: read / writing |
+|---|---|---|---|
+| 30,282 tokens | 1,736 tok/s | 125.6 tok/s | 1,633 / 107.7 |
+| 137,446 | 1,632 | 123.6 | 1,543 / 103.4 |
+| 266,044 | 1,437 | 101.1 | 1,367 / 90.5 |
+| 529,364 | 1,200 | 95.4 | 1,136 / 84.2 |
+| 748,048 | 956 | 82.1 | 888 / 72.7 |
 
 The cards hold all of the experts at the start. As a conversation grows, its K/V pages take expert slots (`FNX_ARENA=1`),
 and the experts they push out are copied in from RAM when a token picks them. That is part of why writing slows with depth.
@@ -214,6 +216,7 @@ blocks are tried before the rules below send it back to the chain. The edits and
 | **Q6_K experts, repacked for Pascal.** Layers 16-39 keep their down experts in Q6_K. One 210-byte group of 128 rows does not fit the P100's 48 KB of shared memory, so the loader repacks each super-block into two half blocks (`T_Q6_KH`, 106 bytes each, the same values). The expert kernels read them in decode and prompt paths. | `tensor_convert.hpp`, `p100_iq_gemm.cuh`, `p100_moe_rows.cuh`, `p100_moe.cu`, `kernels.cu` |
 | **Down experts split by whole super-blocks.** Half of a down row is 256 values, one K-quant super-block. | `model.cpp` |
 | **Q5_K prompt rows on the 64-row tiles** (`FNX_Q5K_V64`, 2 by default). Sixteen of the 40 layers keep their experts in Q5_K. Its 12 staging words a row do not fit the 128-row tiles at 256 lanes (53 KiB), so the prompt path ran them on 128 lanes; the 64-row tiles hold them at 256 (32 KiB). The same values: the yardstick with 500 tokens of each text through the prompt path is byte-identical. A 38,844-token read on 2 x P100 at 150 W, three interleaved rounds: 1,704 → 1,815 tok/s, the rest level. `1`: the down rows only, `0`: as before. | `p100_moe.cu` |
+| **hc and expert row kernels for the decode windows** (5 Dec, from a contributor's patch set). hc: with 64 shares on 56 blocks, a column's idle lanes take the block's second share at once, so every share's weights are in flight before the barrier (Qwen4's build only). Expert rows (`FNX_ROWS_W=1` with `FNX_ROWS_G1=4`, set in the profile): gate\|up and down rows in kernels that add in the order of the launches they replace. The code edits' answers byte for byte as before; fresh writing 122.2 → 145.2, edits 229.8 / 241.3 → 272.0 / 284.5, the answer after a 36k read 115.8 → 137.4. | `hc.cuh`, `p100_moe_rows.cuh` |
 | **The draft layer from the GGUF.** The draft layer is `blk.40`. Its `eh_proj` splits into the embedding and hidden halves, and `hc_head` is the mixer (`--mtp nextn`). | `model.cpp` |
 | **P100 attention kernels for 8 query heads a KV head.** Flash-Next has 12. Reading went from 1,240 to 1,596 tok/s against the generic kernels. | `p100_attn.cuh` |
 | **`FNX_ROWS_G1`**: the decode expert kernels give a row 4 lanes when it is short (gate and up: 512 values) and 1 lane when it is one super-block (down). Fresh writing went from 118.3 to 122.4. | `p100_moe_rows.cuh` |
