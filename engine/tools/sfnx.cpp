@@ -48,6 +48,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+extern "C" void fnx_wait_stats_report(const char* tag);   // Task H, src/prefill.cu (FNX_WAIT_STATS=1)
 
 namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
 
@@ -811,6 +812,7 @@ struct Server {
         std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
                       fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
         say(buf);
+        fnx_wait_stats_report("DONE");
     }
 
     // a prompt read the engine had no room for (fnx::Refused): ERR for the request, and no DONE (the front end reads

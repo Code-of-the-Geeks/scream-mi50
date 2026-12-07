@@ -132,3 +132,77 @@ Note: `FREE-CARD-CONFIRMED` is not a valid shell variable name, so `export FREE-
 - **PLE Q5_0 dequant: VERIFIED bit-exact vs gguf-py** (32768/32768 values, max abs err 0).
 - **Bring-up kit: present; drive.py protocol: VERIFIED** offline (--parse-test) and against the CPU mock (5-token GEN -> DONE, STOP -> cancel).
 - **Not done (by contract):** nothing executed on the GPU, the engine binary was never started, smoke-check.sh not run (guard verified to refuse). Nothing committed. ~/scream-mi50 untouched.
+
+---
+# ADDENDUM — Task G (2026-12-07): selftest expert-tile failure + prefill (GPU runs on the free card)
+Diff of this step: `~/scream-work/bringup/taskG-selftest.diff` (taskE-prep.diff untouched). Work dir: `~/scream-work/taskG/` (probes, logs, `pp3k.py`).
+Build: `make -f Makefile.gfx906 -j4 MODEL=q35 B=$PWD/build-gfx906-fix` -> `repo/build-gfx906-fix/strata-split-2` (incremental from a copy of build-gfx906-bringup; only selftest.o rebuilt + relink).
+Bring-up kit: `bringup/profile-fix.json` (= profile-bringup.json, exe -> build-gfx906-fix, FNX_SELFTEST=1, log logs/taskG-engine.log);
+`bringup/bench.py` now takes `BENCH_PROFILE=` / `BENCH_LOG=` env overrides (original kept as `bench.py.taskE`).
+
+## 1. Selftest "card 0: expert tile: 1317 of 4320 values wrong" — ROOT CAUSE: the test's reference, not the kernel
+- `selftest_card` stops at the first failure, so before the fix only "expert tile" ran (dense/dp4a/recurrent never ran).
+- `test_expert` calls `moe_gate_up_mma` (Q8_0, 96 rows x 128 cols, jobs of 40 + 5 tokens). With `FNX_ARCH=60` that is `p100_moe` (moe_mma.cu:36-39): the
+  **FP16 HFMA2 expert kernel**: per 64 columns a `half2` accumulator gets 32 fused f16 FMAs per lane (x = even cols, y = odd cols), start chunk
+  `(r%128/8)&7` rotating, then `fold_one` into f32. The test's rule `|gpu-ref| <= 1e-4 * sum|terms|` was written for RDNA WMMA (f32 accumulation;
+  selftest.cu header comment). f16 accumulation of 32 products of magnitude ~10-60 is legitimately off by up to 5.5e-4 * mag. The selftest is HIP-only,
+  so it never ran on a P100 either: it would fail there identically.
+- Proof (`taskG/probe_expert.cu`, linked against the engine's own objects, same Rng/seed/inputs): GPU output is **bit-identical to a host emulation of
+  the kernel's f16 pipeline in 4320/4320 values**, for every `FNX_PF_JOBV` 0..7 (the same 1317 fail the 1e-4 rule in every mode; max |err|/mag 5.476e-4;
+  no zeros, no misplaced rows/tokens). No wave64/shfl/ballot/__ldcg issue in this kernel. Example: t=0 r=11 gpu=-170.609375 emu=-170.609375 exact=-170.3125.
+- FIX (selftest.cu, `#if FNX_ARCH < 70` only): the expert value must equal the host emulation of p100_moe's arithmetic **bit for bit** (stricter than
+  before: any wrong lane/row/token/job/order changes bits), AND stay within the f16-summation bound 32*2^-11*mag of the exact sum (backstop).
+  The RDNA/f32 branch keeps the 1e-4 rule. Not a tolerance relaxation: a single-ulp difference now fails.
+- RESULT: standalone `taskG/selftest_main` (engine objects, no model): `self-test PASSED: card 0: expert tile, dense product, dp4a, recurrent step`
+  (FNX_PF_JOBV unset and 6). In the engine (FNX_SELFTEST=1): `The split engine's self-test passed on gfx906 (card 0: ...4 checks...; card 1: ...)`.
+
+## 2. NEW blocker found: with FNX_SELFTEST=1 the engine dies at warm-up "window: a ring sum timed out" (2/2 starts)
+- Every earlier start (FNX_SELFTEST=0) got through warm-up. Now selftest passes, then `warm: verify 1 rows done` -> `sfnx: failed: window: a ring sum timed out`.
+- Mechanism (analysis, partly confirmed): both logical cards live on ONE GPU and synchronise by device-side spin waits — `k_ring` (`rtake`, 4e9-clock
+  timeout) for windows, and in the prompt path `cuStreamWaitValue32` which hip/cuda.h implements as a 1-thread spin kernel `fnx_memop_wait`
+  (8e9-clock timeout, **silent**) in stream order. HIP multiplexes all streams onto `GPU_MAX_HW_QUEUES` (default 4) hardware queues round-robin; the engine
+  creates ~10 streams per logical card (engine.cu st/st2/st3, prefill st3/ring_st/ag_st/cs, p100_dma cs/cs2/fs, p100_cpu cs/ds, + per-thread side/zero streams
+  from fnx_hip.h). A spin-wait kernel queued in the same HW queue *ahead of* the other card's signalling work can only end by timeout. The selftest
+  creates extra streams on the main thread (fnx_side_stream/fnx_zero_dev per logical card, hipBLAS handle) which shifts the round-robin assignment so the
+  windows' ring kernels collide -> deterministic timeout. Same class as Task E residual risk #1.
+- `GPU_MAX_HW_QUEUES=16` (FNX_SELFTEST=1): warm-up PASSED, model READY, first 3k prompt prefilled; the second prompt then died with
+  `prefill: a pass did not finish in 120 s (a ring step's flag never came?)` -> more queues move the collision, do not remove it.
+- Prefill hypothesis that follows: the 33-37 t/s prompt path = repeated multi-second silent `fnx_memop_wait` timeouts when a wait shares a HW queue with
+  the signal it waits for (83 s for 3041 tokens ~ a dozen-plus 4-5 s stalls). The real fix is an `FNX_NCARD=1` build (no cross-card waits) or forcing
+  every cross-card wait/signal stream onto its own HW queue.
+
+## 3. Fix 2 (selftest.cu, all arches): the self-test runs on one private stream, destroyed at the end
+- Before: Dev::up/down + cudaMemset went through fnx_hip.h `fnx_memcpy/fnx_memset` (per-thread side stream per logical card, never destroyed), the kernels
+  and `moe_gate_up_mma`/`gdn_step` on the null stream, hipBLAS on its default stream. Now: `g_st` (non-blocking) created in `selftest_card`, every copy /
+  memset / launch / hipBLAS (`cublasSetStream`) / sync on it, `StGuard` syncs + destroys it on every return path. Nothing of the self-test holds a HW queue afterwards.
+- Rebuilt (selftest.o + relink): standalone selftest_main PASSED (4 checks). Engine start result: see below.
+- **Engine start with FNX_SELFTEST=1 after fix 2: PASSED + ran.** `self-test passed on gfx906 (card 0: expert tile, dense product, dp4a, recurrent step ...; card 1: same)`,
+  warm-up OK (no ring timeout; before fix 2: 2/2 starts died), loaded 225.7 s. Smoke (`drive.py --profile profile-fix.json --ids 760,6511,314,9338,369`):
+  answer `' Paris. The capital of Germany is Berlin. The capital of Italy is Rome.'`, tg 72.2 t/s. Logs: bringup/logs/taskG-smoke3.log, taskG-engine3.log.
+  This confirms the stream/HW-queue mechanism for the warm-up timeout (fix 2 changed nothing else).
+- bench (fix binary, FNX_SELFTEST=1, bringup/logs/taskG-bench.nohup): pp_3k 36.7 t/s (before 36.7), tg_shallow 69.9 (before 69.8); the run ended before depth_fill (session time limit) — depth_fill not re-measured this step (before 33.4; the fix touches only selftest.cu, so no change is expected).
+
+## 4. Prefill — status at the end of Task G (NOT recovered)
+| run (fix binary, FNX_SELFTEST=1) | warm-up | pp_3k |
+|---|---|---|
+| default (GPU_MAX_HW_QUEUES=4) | OK | 36.7 t/s (= before) |
+| GPU_MAX_HW_QUEUES=16, before fix 2 | OK | 1st prompt done (number lost), 2nd prompt: "a pass did not finish in 120 s" |
+| GPU_MAX_HW_QUEUES=16, after fix 2 | **ring sum timed out** | — |
+| GPU_MAX_HW_QUEUES=32, before fix 2 | hung / killed at "verify 1 rows done" (inconclusive) | — |
+Reading: whether the two logical cards' cross-card spin waits complete depends on which HW queue each stream lands on. That is the same failure as
+the prefill slowness hypothesis (silent `fnx_memop_wait` timeouts, hip/cuda.h, 8e9 clocks ~4.6 s at 1.7 GHz; 83 s / 3041 tokens ~ 18 such stalls).
+Not proven by a profile yet. Next steps, in order:
+1. `FNX_PROF=1` pp_3k: `fnx prof branje` line, per-stage ms (which stage holds the ~80 s).
+2. Count the waits that time out: make `fnx_memop_wait` set a host-visible counter on timeout (one-line change in hip/cuda.h) -> if count x 4.6 s ~ 80 s, confirmed.
+3. Real fix: `FNX_NCARD=1` build (Task E item 2), so there are no cross-card waits on one GPU. Stopgap: give the prompt path's wait/signal streams their own
+   HW queues (create them first, or with `hipStreamCreateWithPriority`), or `FNX_HIP_MEMOP=native` (barrier-value packets; upstream notes it is not
+   reliable for answers on RDNA).
+Not done for lack of time: PLE major-fault check (lever a: note `lock_in_ram` is an anonymous copy, not mlock, so `ulimit -l`=8192 KB does not matter;
+the log says "locked in RAM"; swap 0 -> 0), the FNX_PF_JOBV/MOE_Q8/F16ACC/PASS/JOB table, depth_fill re-measure.
+
+## GATE STATUS — Task G
+- Selftest: **PASS**, all 4 checks on both logical cards, in the engine with FNX_SELFTEST=1 (root cause = f32-WMMA reference applied to the f16 P100 kernel; fixed by a bit-exact emulation check). 
+- Engine start with FNX_SELFTEST=1: **fixed** (the self-test's leftover streams caused "ring sum timed out" at warm-up; now private stream).
+- Regression smoke: **PASS** (" Paris.", tg 72.2 t/s).
+- Prefill: pp_3k 36.7 -> 36.7 (unchanged), depth_fill 33.4 -> not re-measured. Root cause narrowed to cross-card spin-wait / HW-queue sharing on one GPU; not fixed.
+- Binary: `repo/build-gfx906-fix/strata-split-2` (sha256 767c0858a4992542...). Diff: `bringup/taskG-selftest.diff`. Profile: `bringup/profile-fix.json`. Nothing committed; ~/scream-mi50 untouched.
