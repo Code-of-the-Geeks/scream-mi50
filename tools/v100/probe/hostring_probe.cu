@@ -1,7 +1,7 @@
 // hostring_probe: the engine's HOSTRING exchange pattern in isolation. Two cards, one page-locked mapped portable host buffer per card
 // (the receiver's "mailbox"). Each card's kernel stores tagged 64-bit words (value | tag << 32) into the OTHER card's mailbox with volatile
 // stores, then spins (volatile loads, clock64 timeout) until every word of its own mailbox carries the tag: a ping-pong of `iters` rounds.
-// Reports per round time and timeouts. Build: nvcc -O3 -gencode arch=compute_70,code=sm_70 hostring_probe.cu -o hostring_probe
+// Reports per round time and timeouts. argv: words rounds fence hostalloc-flags peer(0/1). Build: nvcc -O3 -gencode arch=compute_70,code=sm_70 hostring_probe.cu -o hostring_probe
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -34,8 +34,16 @@ int main(int argc, char** argv) {
         CK(cudaHostAlloc(&err[d], 4, cudaHostAllocPortable | cudaHostAllocMapped));
         *err[d] = 0;
     }
-    for (int d = 0; d < 2; ++d) { CK(cudaHostAlloc(&box[d], n * 8ull, flags)); for (int i = 0; i < n; ++i) box[d][i] = 0; }
-    std::printf("n=%d words, %d rounds, fence=%d, hostalloc flags=0x%x\n", n, iters, fence, flags);
+    const bool peer = argc > 5 && std::atoi(argv[5]) != 0;   // 1: each mailbox in its card's VRAM, the other card stores into it over P2P (NVLink here)
+    if (peer) {
+        int can01 = 0, can10 = 0;
+        CK(cudaDeviceCanAccessPeer(&can01, 0, 1)); CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+        std::printf("cudaDeviceCanAccessPeer 0->1 %d, 1->0 %d\n", can01, can10);
+        if (!can01 || !can10) return 4;
+        for (int d = 0; d < 2; ++d) { CK(cudaSetDevice(d)); CK(cudaDeviceEnablePeerAccess(1 - d, 0)); CK(cudaMalloc(&box[d], n * 8ull)); CK(cudaMemset(box[d], 0, n * 8ull)); CK(cudaDeviceSynchronize()); }
+    } else
+        for (int d = 0; d < 2; ++d) { CK(cudaHostAlloc(&box[d], n * 8ull, flags)); for (int i = 0; i < n; ++i) box[d][i] = 0; }
+    std::printf("n=%d words, %d rounds, fence=%d, %s\n", n, iters, fence, peer ? "mailboxes in VRAM, peer stores (P2P)" : "mailboxes in page-locked host memory (HOSTRING)");
     double worst = 0, sum = 0;
     for (int it = 1; it <= iters; ++it) {
         const auto t0 = std::chrono::steady_clock::now();

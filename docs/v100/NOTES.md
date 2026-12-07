@@ -131,4 +131,105 @@ fill sentence) is n-gram-lookup heaven; the realistic depth decode figures are t
 | 65,536 | 567 MiB | 613 (117,696) | 60,501 | 4,292 | 57,115 tok @ 3,959 | **PASS** | 180-205 |
 | 131,072 | 385 MiB | 765 (146,880) | 124,301 | 4,113 | 120,972 tok @ 3,921 | **PASS** | 152-183 |
 | 262,144 | 383 MiB (369 after) | 763 (146,496) | 250,801 | 3,749 | 241,789 tok @ 3,487 | **PASS** | 122-184 |
-Shallow tg unchanged by the context size (272 / 189 at every ctx). pp_3k at 131k: 3,664 / 3,128.
+| 524,288 | 381 MiB (363 after) | 734 (140,928) | 503,801 | 2,958 | 484,908 tok @ 2,057 | **PASS** | 116-134 |
+| **786,432** | 377 MiB (365 after) | 551 (105,792), up to 768,960 by lending | 764,501 | 2,127 | 729,705 tok @ 1,043 | **PASS** | 57-71 |
+
+Shallow tg unchanged by the context size (272-273 / 188-189 at every ctx). pp_3k at 131k: 3,664 / 3,128.
+**Max stable context: 786,432** (upstream's own 2x P100-16 GB profile value): loads, fills 764,501 tokens, answers the needle
+3/3 at 729,705 tokens, VRAM steady at ~365-377 MiB free per card from READY to the end. Not tried above 786,432 (the pool's
+ceiling with every expert slot lent is ~769k-810k positions depending on --max-context).
+
+### Long-context wait stats (the fresh reads > 20k tokens; per request)
+| ctx | read tokens | waits | >= 1 s | pending | max wait ms (cumulative) | read s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 65k | 60,501 | 10,616 | 0 | 0 | 312 | 14.1 |
+| 131k | 124,301 | 21,944 | 0 | 0 | 322 | 30.2 |
+| 262k | 250,801 | 43,268 | 0 | 0 | 518 | 66.9 |
+| 524k | 503,801 / 484,908 | 87,080 / 84,252 | 6 / 136 | 0 | 1,081 / 1,347 | 170 / 236 |
+| 786k | 764,501 / 729,705 | 132,392 / 126,732 | 128 / 360 | 0 | 2,534 / 3,510 | 359 / 700 |
+
+Waits of 1 s and more appear only past 262k and grow with depth: one 2,048-row chunk's attention over 500k-760k keys takes
+seconds, and the other card's stream waits for it (the wait is for work in flight, every one completes: pending 0, no hang, right
+answers). This is not the gfx906 class (waits that never complete and time out at ~4.5 s at 3k tokens): at the 3k prompt there are 0.
+
+## 10. NVLink / P2P (step 4)
+- The cards **can** peer: `cudaDeviceCanAccessPeer` 0->1 = 1, 1->0 = 1; `nvidia-smi topo -m` NV6 (6 links x 25.8 GB/s).
+- **The engine never uses it on CUDA.** In this tree the card-to-card exchange exists only as `FNX_HOSTRING=1` (page-locked host
+  mailboxes): upstream's engine/CMakeLists.txt hard-codes `FNX_HOSTRING=1` for the CUDA target, the CUDA peer-ring sources are not in
+  the release (`peer_probe.hpp` is declared but `peer_probe.cu` is absent; `#if !FNX_HOSTRING` survives only in model.cpp's
+  IOMMU/BAR1 checks), and `FNX_PEER` / `FNX_PF_RCCL` are compiled only under `FNX_HIP` (engine.cu: "FNX_PEER (AMD only ...)").
+  The log says so at every load: "HOSTRING build: ... peer access is never enabled, no peer probe, IOMMU and BAR1 checks skipped".
+  => **peer ON vs host-ring cannot be measured in the engine**: only one path exists. Building `FNX_HOSTRING=0` would mean writing
+  the CUDA peer ring — a port, out of scope (STOP rule: no kernel semantics hacks).
+- What NVLink would buy, measured with `tools/v100/probe/hostring_probe.cu` (the engine's exchange pattern: tagged 64-bit volatile
+  stores into the other card's mailbox, volatile spin on one's own; a round = both cards' kernels + host sync, so ~10 us is launch
+  overhead):
+
+| words per exchange | host-ring (pinned host, cross-NUMA) | P2P over NVLink (VRAM mailboxes) |
+|---:|---:|---:|
+| 64 | 13.6 us | 11.5 us |
+| 4,096 | 19.6 us | 12.3 us |
+| 65,536 | 103.8 us | 25.2 us |
+
+  A decode row's ring sum is N/2 = 1,024 pair-words per card, i.e. the 64-4,096 band: NVLink saves a few us per exchange; with the
+  window's ~100 exchanges that bounds the decode gain at roughly 0.3-0.7 ms of a ~7-10 ms round (~5 %). The prompt path's bulk
+  exchanges are copy-engine copies and would gain more (4x at 64k words), but they overlap compute already (pp ~3.7k tok/s).
+  Worth it only as a later project: a CUDA `FNX_PEER` port (the HIP peer path in src/hip/peer.h is the template).
+
+## 11. llama.cpp, same file, same box (step 6)
+- No Qwen4-capable llama.cpp ran here: `~/llama.cpp` (afe77e18f) refuses the GGUF ("unknown pre-tokenizer type: 'qwen4'");
+  `/mnt/nvme/qwen4/build-cuda` dies with "Illegal instruction" (built `GGML_NATIVE=ON` on another CPU; this one is a Broadwell
+  E5-2690 v4, no AVX-512). Built upstream master `a9d9b7e webgpu : use Taylor series for webgpu ELU, XIELU, and EXPM1 (#33867)` in ~/v100-work/llama.cpp: CUDA 12.9, `CMAKE_CUDA_ARCHITECTURES=70`, native CPU.
+- `llama-server -m <UD-Q4_K_XL> -ngl 999 -c 65536 -cb -np 1 -fa on`, with MTP: `--spec-type draft-mtp -md mtp-Qwen4-35B-A3B-Q8_0.gguf
+  -ngld 999 --spec-draft-n-max 2`. Everything on the GPUs (12.4 / 15.8 GiB used). Same prompts (tools/v100/llama_bench.py,
+  `cache_prompt=false`, temperature 0); figures from the server's own timings.
+
+| | llama.cpp no draft | llama.cpp MTP (n-max 2) | **Scream-v100 spec 0 (pure)** | **Scream-v100 spec 2 (MTP + lookup)** |
+|---|---:|---:|---:|---:|
+| tg_shallow (pumps) | 81.3 | 106.2 | 146.2 | **272.9** |
+| tg_shallow_2 (refrigerator) | 81.1 | 108.8 | 146.2 | **189.3** |
+| pp_3k fresh | 2,646 | 2,356 | 3,734* | **3,680** |
+| pp_3k_b fresh | 2,930 | 2,562 | 3,249* | **3,150** |
+| fresh 60.5k read | 2,579 | 2,116 | 4,386 | **4,292** |
+| decode after the 60.5k read (repetitive) | 65.2 | 96.8 | 137.9 | 384 (lookup) |
+| max context on 2x16 GB | 65,536 set (fits) | | | **786,432 (needle 3/3 at 730k)** |
+\* the spec-0-with-lookup load; pure spec 0 did not rerun pp (the prompt path does not depend on the draft mode).
+
+Scream-v100 vs llama.cpp, best of each: **decode 1.7-2.6x** (189-273 vs 106-109), **prompt 1.2-1.7x** (3,150-3,680 vs
+2,562-2,930 at 3k; 4,292 vs 2,579 at 60k), and 12x the context.
+
+## 12. Results summary (definition of done)
+| gate | result |
+|---|---|
+| sm_70 compile | **clean**, every file (32 nvcc warnings, same dead-branch pattern). Makefile.v100, no HIP/gfx906 shim |
+| model | UD-Q4_K_XL, sha256 fbb5c8fd...9f595b **verified**; served this tier (no Q4_K_M fallback needed) |
+| FNX_SELFTEST=1 | **pass, both cards** (wmma, expert tile, dense product, dp4a, recurrent step) — tolerances untouched |
+| Volta bug found + fixed | k_hc full-mask `__shfl_xor_sync` from 16 of 32 lanes -> hang under ITS; live-lane mask, bit-identical math |
+| FNX_WAIT_STATS, pp_3k | **0 waits >= 1 s, 0 pending** (396 waits, max 79 ms) — no gfx906 queue-sharing deadlock |
+| tg spec 0 / spec 2 | 146.2 / **189.3-272.9** tok/s (65k ctx; unchanged up to 786k ctx at shallow depth) |
+| pp_3k fresh | **3,150-3,680** tok/s |
+| depth | 60.5k fill 4,292; 124k 4,113; 251k 3,749; 504k 2,958; 765k 2,127 tok/s |
+| max stable ctx | **786,432** (~365-377 MiB free/card throughout) |
+| needle QA | **3/3** at 57k, 121k, 242k, 485k and **730k** |
+| smoke | "The capital of France is" -> **" Paris."**; STOP -> cancel |
+| NVLink | P2P capable (NV6) but **the engine's CUDA tree is HOSTRING-only** — no peer path to switch on; probe: P2P 1.2-4x faster per exchange, est. <= ~5 % decode gain |
+| llama.cpp same file | no-draft 81 / MTP 106-109 tg, 2,356-2,930 pp_3k — Scream-v100 wins by 1.7-2.6x tg, 1.2-1.7x pp |
+
+### Reproduce
+```sh
+make -f Makefile.v100 -j4                                    # build-v100/strata-split-2 (~40 min, kernels_p2 ~25 min)
+python3 tools/v100/mkvocab.py <model.gguf> ~/v100-work/prep/vocab.json
+cd tools/v100 && python3 drive.py --profile profile-v100.json --prompt "The capital of France is" --max-new 32 --stop-test
+BENCH_SPEC=2 BENCH_CTX=65536 BENCH_FILL=5500 BENCH_ROUNDS=smoke,pp,tg,depth,needle BENCH_NEEDLE=<mkneedle.py 60000 out> python3 bench.py
+BENCH_NODRAFT=1 BENCH_SPEC=0 ... python3 bench.py          # pure one-token decode
+```
+Runtime env that matters: `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1` (the P1000 display card stays out),
+`CUDA_MODULE_LOADING=EAGER` (not the cause of the hang, kept: lazy loading is documented to deadlock spinning kernels),
+the rest is upstream's 2x P100-16 GB profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) plus `FNX_PLE_RAM=1`.
+
+### Follow-ups
+- Audit the other P100 kernels for the same full-mask-in-divergent-code pattern (compute-sanitizer `--tool synccheck` on a
+  one-card tool such as moe_tile_test); everything this bench touches runs, but paths not exercised here (batched lanes --batch > 1,
+  FNX_DFLASH2, CPU experts) are unverified on sm_70.
+- Makefile.v100: `kernels_p%.o` should depend on the .cuh headers.
+- A CUDA `FNX_PEER` (NVLink) exchange, if the ~5 % decode headroom is wanted.
