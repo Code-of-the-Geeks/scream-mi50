@@ -298,9 +298,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             for (int cc = 0; cc < HC; ++cc) {
                 const size_t urow = (size_t) cc * N + v2 * H_UPC + udd;
                 const int8_t* wp = a.w_up.q + urow * LR + uj * 32;
+#if !FNX_GFX906   // gfx906 has no prefetch instruction (and the PTX would not assemble): dropped, the loads just miss
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp));
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp + 16));
                 if (uj == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.w_up.d + urow * (LR / 32)));
+#else
+                (void) wp;
+#endif
             }
     grid_sync(a.bar, a.err, grid);
     if constexpr (ONE) {

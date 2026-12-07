@@ -59,8 +59,9 @@ template <typename T> struct Dev {
     }
 };
 
-uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
+uint16_t h16(float x) { const __half h = __float2half(x); uint16_t u; std::memcpy(&u, &h, 2); return u; }   // gfx906: __half_as_ushort does not overload here
 
+#if !FNX_GFX906   // gfx906 has no WMMA/MFMA: the stand-in is not built, its case is not in tests[]
 // ---- wmma: C = A B for one 16 x 16 x 16 tile, A and B in the layout LA / LB (ldm 24), stored row- or column-major
 constexpr int T1_LD = 24;
 template <typename LA, typename LB>
@@ -123,6 +124,8 @@ std::string test_wmma() {
     if (!(e = t1_case<col_major, row_major>("A col, B row", false, false, A, B, pa, pb, cr, cc)).empty()) return e;
     return "";
 }
+
+#endif  // !FNX_GFX906 (wmma)
 
 // ---- expert: moe_gate_up_mma on a Q8_0 matrix
 std::string test_expert() {
@@ -188,7 +191,33 @@ std::string test_expert() {
                 const double term = (double) wf[(size_t) r * ncols + k] * (double) xf[(size_t) t * ncols + k];
                 ref += term, mag += std::fabs(term);
             }
+#if FNX_ARCH < 70
+            // gfx906 Task G: below sm_70 moe_gate_up_mma is p100_moe (p100_moe.cu), the FP16 HFMA2 expert kernel: per 64 columns a half2
+            // accumulator (lane x the even columns, y the odd ones) takes 32 fused f16 FMAs each, starting at the uint4 chunk (r % 128 / 8) & 7
+            // and wrapping, then folds into an f32 sum. The 1e-4 rule below is for f32-accumulating WMMA tiles; f16 sums of 32 terms are
+            // legitimately ~5e-4 of mag off (measured; all FNX_PF_JOBV modes give the same bits). So here the check is exact: the kernel's
+            // own arithmetic emulated on the host must match bit for bit (a wrong lane, row, token or job is off by whole products),
+            // plus the f16 summation bound against the exact sum (32 terms a lane, u = 2^-11 -> 32 * 2^-11 of mag) as a backstop.
+            float emu = 0.f;
+            const int cc0 = ((r % 128) / 8) & 7;
+            for (int u0 = 0; u0 < ncols / 8; u0 += 8) {
+                _Float16 hx = 0, hy = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const int cu = u0 + ((cc0 + c) & 7);
+                    for (int p = 0; p < 4; ++p) {
+                        const int k = cu * 8 + 2 * p;
+                        const size_t wi = (size_t) r * ncols + k, xi = (size_t) t * ncols + k;
+                        hx = (_Float16) ((double) (_Float16) wf[wi] * (double) (_Float16) xf[xi] + (double) hx);
+                        hy = (_Float16) ((double) (_Float16) wf[wi + 1] * (double) (_Float16) xf[xi + 1] + (double) hy);
+                    }
+                }
+                emu += (float) hx + (float) hy;
+            }
+            const float got = out[(size_t) t * nrows + r];
+            if (std::memcmp(&got, &emu, 4) != 0 || std::fabs((double) got - ref) > 32.0 / 2048.0 * mag) ++bad;
+#else
             if (std::fabs((double) out[(size_t) t * nrows + r] - ref) > 1e-4 * mag) ++bad;
+#endif
         }
     return bad ? "expert tile: " + std::to_string(bad) + " of " + std::to_string(ntok * nrows) + " values wrong" : "";
 }
@@ -309,7 +338,11 @@ std::string selftest_card(int dev, std::string& covered) {
     struct T {
         const char* name;
         std::string (*fn)();
-    } const tests[] = {{"wmma", test_wmma}, {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
+    } const tests[] = {
+#if !FNX_GFX906
+        {"wmma", test_wmma},
+#endif
+        {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
     covered.clear();
     for (const T& t : tests) {
         const std::string bad = t.fn();

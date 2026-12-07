@@ -18,7 +18,7 @@
 #include <type_traits>
 #include <vector>
 
-#if FNX_HIP
+#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
 // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
 #undef __vsubss4
 #undef __vsub4
@@ -29,7 +29,7 @@
 #endif
 #include "common.cuh"
 #include "vecdotq.cuh"
-#if FNX_HIP
+#if FNX_HIP && !FNX_GFX906
 #undef __shfl_sync
 #undef __shfl_up_sync
 #undef __shfl_xor_sync
