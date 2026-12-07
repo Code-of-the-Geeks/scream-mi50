@@ -2324,6 +2324,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 
 }  // namespace fnx
 
+#if FNX_HIP   // CUDA: src/v100/wait_stats.cpp
 // Task H: FNX_WAIT_STATS=1 report of the stream-wait spin kernels (hip/cuda.h), cumulative + delta since the last report, on stderr.
 extern "C" void fnx_wait_stats_report(const char* tag) {
     FnxWaitStats* s = fnx_wait_stats();
@@ -2342,3 +2343,4 @@ extern "C" void fnx_wait_stats_report(const char* tag) {
     std::fflush(stderr);
     last = c;
 }
+#endif

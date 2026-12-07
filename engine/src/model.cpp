@@ -4,6 +4,9 @@
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
+#if !FNX_HIP && FNX_CUDA_SELFTEST
+#include "selftest.hpp"
+#endif
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
@@ -165,7 +168,11 @@ void check_cards() {
         }
         (void) FNX_ARCH;
 #else
-        require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
+        // FNX_CARD_ARCH (Makefile.v100): the code is generated for this card while FNX_ARCH picks the compute paths
+#ifndef FNX_CARD_ARCH
+#define FNX_CARD_ARCH FNX_ARCH
+#endif
+        require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_CARD_ARCH);
 #endif
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
@@ -175,6 +182,15 @@ void check_cards() {
         if (!skip_bar1) check_bar1(dev, bdf, dir, prop);
 #endif
     }
+#if !FNX_HIP && FNX_CUDA_SELFTEST
+    if (env_flag("FNX_SELFTEST"))
+        for (int dev = 0; dev < NCARD; ++dev) {
+            std::string covered;
+            const std::string bad = selftest_card(dev, covered);
+            if (!bad.empty()) throw std::runtime_error("the kernel self-test failed on card " + std::to_string(dev) + ": " + bad);
+            std::fprintf(stderr, "fnx: self-test passed: %s\n", covered.c_str());
+        }
+#endif
 #if FNX_HIP
     // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
 #if FNX_GFX906
