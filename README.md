@@ -55,6 +55,7 @@ config pointing `exe` at `strata-split-1`; bring-up kit and profiles (256k, spec
 
 Everything with numbers and dead ends: [docs/gfx906/README.md](docs/gfx906/README.md) ·
 ISA findings: [docs/gfx906/FINDINGS.md](docs/gfx906/FINDINGS.md) ·
+dual-MI50 16 GB bring-up: [docs/gfx906/HANDOVER-DUAL-MI50.md](docs/gfx906/HANDOVER-DUAL-MI50.md) ·
 per-file port map: [docs/gfx906/PORTMAP.md](docs/gfx906/PORTMAP.md) ·
 patches vs upstream: [patches/gfx906/](patches/gfx906/).
 

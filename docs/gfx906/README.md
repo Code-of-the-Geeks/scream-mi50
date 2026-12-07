@@ -81,3 +81,5 @@ Runtime env for one card: `FNX_PEER=0 FNX_PF_RCCL=0 FNX_HC_GRID=60 FNX_ARENA=0`,
 Upstream MIT license retained (`LICENSE`, `NOTICE.md`); port work (C) Code of the Geeks,
 same MIT terms. This branch (`gfx906`) is based on upstream `20e8f0b`; `main` tracks upstream.
 Model: Unsloth Qwen4-35B-A3B UD-Q4_K_XL (Apache-2.0).
+
+Bringing up a **dual-MI50 16 GB** machine? Start at [HANDOVER-DUAL-MI50.md](HANDOVER-DUAL-MI50.md).
