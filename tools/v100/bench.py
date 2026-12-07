@@ -19,6 +19,10 @@ def setarg(flag, val):
     if val is None: return
     i = args.index(flag); args[i + 1] = val
 setarg('--spec', os.environ.get('BENCH_SPEC')); setarg('--max-context', os.environ.get('BENCH_CTX'))
+if os.environ.get('BENCH_NODRAFT'):   # spec 0: the engine refuses K=0 with a draft layer; no MTP layer, no n-gram lookup drafts
+    for flag, n in (('--mtp', 2), ('--draft-vocab', 2), ('--lookup', 2)):
+        if flag in args: i = args.index(flag); del args[i:i + n]
+    args += ['--lookup', '0']   # the engine's default is 15
 argv = [prof['exe'], '--serve'] + args
 logpath = os.environ.get('BENCH_LOG', '/home/cotg/v100-work/logs/bench-engine.log')
 os.makedirs(os.path.dirname(logpath), exist_ok=True)

@@ -79,3 +79,56 @@ Branch `v100` off `gfx906`. Written incrementally; a section without numbers mea
 - `"The capital of France is"` -> **" Paris. The capital of France is not London. ..."** (32 tokens). STOP mid-reply -> `finish=cancel`. PASS.
 - 32 tokens at 201 tok/s (drafts 16/23 accepted), 5-token prompt 13 ms.
 - FNX_WAIT_STATS (cuStreamWaitValue32, whole load incl. the 1,100-token warm read): 396 waits, 0 >= 1 s, 0 pending, max 32 ms.
+
+## 7. Bench, 65,536 ctx, spec 2 (tools/v100/bench.py; logs in ~/v100-work/logs/bench-s2-65k.*)
+pp = prompt tokens read / read time (the engine's DONE line); tg = generated / decode time. Free VRAM at READY and after depth: 567 MiB/card.
+
+| round | prompt | pp tok/s | gen | tg tok/s | drafts acc/off |
+|---|---:|---:|---:|---:|---|
+| smoke "The capital of France is" | 5 | — | 16 | 184.1 | 7/12 — " Paris." |
+| pp_3k (fresh) | 3,041 | **3,680** | 8 | 164 | |
+| pp_3k_b (fresh, other text) | 3,002 | **3,150** | 8 | 163 | |
+| tg_shallow (pumps) | 13 | | 395 (EOS) | **272.9** | 273/315 |
+| tg_shallow_2 (refrigerator) | 15 | | 512 | **189.3** | 242/381 |
+| depth_fill (fresh) | 60,501 | **4,292** | 4 | | |
+| depth_decode (49,152 reused + 11,359 read) | 60,511 | 3,505 | 128 | 384 (repetitive text, 113/122 drafts) | |
+| needle q1 (fresh read) | 57,115 | 3,959 | 30 | 205 | **PASS** AMBER-HERON-7319 |
+| needle q2 (49,152 reused) | 57,119 | 3,101 | 11 | 190 | **PASS** locker 46 |
+| needle q3 (fresh read) | 57,116 | 3,940 | 23 | 180 | **PASS** Vellmar |
+
+Needle QA 3/3 at 57k (distinct text: repo docs + man pages, needles at 5/48/88 %, look-alike decoy code at 30 % correctly ignored).
+
+### FNX_WAIT_STATS per request (cuStreamWaitValue32 waits of the prompt path, both cards; the line before each request's slot line)
+| request | waits | >= 1 s | pending | max ms | summed stream-wait s |
+|---|---:|---:|---:|---:|---:|
+| pp_3k (3,041 tok) | 396 | **0** | **0** | 78.8 | 1.56 |
+| pp_3k_b (3,002 tok) | 396 | **0** | **0** | 78.8 | 1.55 |
+| depth_fill (60,501 tok) | 10,616 | **0** | **0** | 312.5 | 25.8 |
+| needle q1/q3 (57k fresh) | 9,912 | **0** | **0** | 323.8 | 25.4 |
+| decode-only requests | 0 | — | — | — | — |
+
+There is no gfx906-type queue-sharing deadlock: 0 waits of 1 s or more and 0 left pending in any request (gfx906 two-logical-card
+build: 36 timeouts of ~4.5 s per 3k prompt). On CUDA these waits are the driver's stream memory ops with no timeout, so a deadlock
+would show as `pending` > 0 and a hang; neither happened in 23,840 + waits. The summed wait time exceeds the read time because
+several streams per card wait at once (pipeline waits for the other card's chunk), not stalls.
+
+## 8. Spec 0 vs spec 2 (65,536 ctx)
+The engine refuses `--spec 0` with a draft layer loaded ("K must be 1..15 (0 only without a draft layer)"), and its n-gram lookup
+drafts are on by default (`--lookup 15`). Pure one-token decode = no `--mtp`, `--lookup 0` (`BENCH_NODRAFT=1`).
+
+| decode mode | tg_shallow (395 tok, EOS) | tg_shallow_2 (512) | decode at 60.5k depth | pp_3k | 60.5k fill |
+|---|---:|---:|---:|---:|---:|
+| spec 0, no lookup (pure) | **146.2** | **146.2** | 137.9 | — | 4,386 |
+| spec 0 + lookup 15 (no MTP) | 221.6 | 147.9 | (413, repetitive) | 3,734 | 4,403 |
+| **spec 2 + MTP nextn + lookup 15** | **272.9** | **189.3** | (384, repetitive) | 3,680 | 4,292 |
+
+Spec 2 = +29..87 % over pure one-token decode at shallow depth. The "repetitive" depth_decode prompt (the gfx906 bench's
+fill sentence) is n-gram-lookup heaven; the realistic depth decode figures are the needle answers (below).
+
+## 9. Context scaling (spec 2; the arena lends expert slots to the K/V pool past its own pages)
+| --max-context | free VRAM/card at READY | K/V own pages (positions) | fill read | fill pp tok/s | needle (fresh read) | needle 3/3 | tg at depth (needle answers) |
+|---:|---:|---|---:|---:|---|---|---|
+| 65,536 | 567 MiB | 613 (117,696) | 60,501 | 4,292 | 57,115 tok @ 3,959 | **PASS** | 180-205 |
+| 131,072 | 385 MiB | 765 (146,880) | 124,301 | 4,113 | 120,972 tok @ 3,921 | **PASS** | 152-183 |
+| 262,144 | 383 MiB (369 after) | 763 (146,496) | 250,801 | 3,749 | 241,789 tok @ 3,487 | **PASS** | 122-184 |
+Shallow tg unchanged by the context size (272 / 189 at every ctx). pp_3k at 131k: 3,664 / 3,128.
