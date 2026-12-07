@@ -60,6 +60,7 @@ The `pp_3k` tg figures are not comparable, as the two texts differ.
 - Against that: two earlier runs of the old binary (`--spec 2` and `4`, context 131072; 8 tokens kept) gave the same 8 `pp_3k` tokens as today's
   old run. An earlier `--spec 1` run of the old binary differed from them at index 1, so this continuation does depend on how it is decoded.
 - Missing control: repeated `pp_3k` runs of old and of new at identical settings. Not run (it needs another service stop).
+- Confirmed after the run: `/data/expert-routes.bin` does not exist on this host and the service env does not reference it, so the `FNX_DIR` path-length difference in `model.o` is benign — neither binary can find a routes file and both take the same no-routes path.
 
 ## Service timings (host clock, UTC)
 Stop 18:38:08 (VRAM used afterwards: 10 MiB). Start 18:46:46, old binary, config unchanged. `/health` ok, `loaded: true`, and one chat completion
