@@ -46,8 +46,8 @@ hipcc --rocm-path=/opt/rocm-6.3.4 \
   -isystem /opt/rocm-6.3.4/include \
   -isystem /usr/include/c++/15 -isystem /usr/include/x86_64-linux-gnu/c++/15 -w
 # link with -L/opt/rocm-6.3.4/lib -Wl,-rpath,/opt/rocm-6.3.4/lib
-make -f Makefile.gfx906 -j4 MODEL=q35      # ~12-15 min; -j6 OOMs on a 30 GB RAM box
-bash build-gfx906.sh                       # produces build-gfx906-n1/strata-split-1
+make -f Makefile.gfx906 MODEL=q35 NCARD=1 B=$PWD/build-gfx906-n1 -j4   # ~12-15 min; -j6 OOMs on a 30 GB RAM box
+# (NCARD=2 gives the two-logical-card strata-split-2 — don't run it on one GPU: spin-wait deadlocks)
 ```
 
 Runtime env for one card: `FNX_PEER=0 FNX_PF_RCCL=0 FNX_HC_GRID=60 FNX_ARENA=0`, plus
