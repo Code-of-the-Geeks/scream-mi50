@@ -1946,7 +1946,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {
-    } else if (b.xh16 && !sh_in) {
+    } else if (b.xh16 && (!sh_in || L.down_e.type == T_Q6_KH)) {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
         p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
