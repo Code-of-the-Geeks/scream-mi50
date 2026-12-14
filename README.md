@@ -68,13 +68,14 @@ patches vs upstream: [patches/gfx906/](patches/gfx906/).
 
 Two bugs surfaced only on this config (both masked on the 32 GB single-card build,
 where `ffs` is too large for `sh_in` or for Q6_K half-block repacking to trigger) and
-needed a fix in `engine/src/moe.cuh` / `engine/src/engine.cu` (uncommitted on `gfx906`,
-not yet reviewed): a fixed 32-wide unit size in the generic down-projection kernel that
-does not divide K-quant block sizes (`ERR moe_down: shape or type does not fit the
-units`), and the generic MoE dispatch not covering this engine's own `T_Q6_KH`
-("Q6_K half-block") type, used only when card-folding halves `ffs` (`ERR moe: expert
-type 46 not handled`). Both are now routed through the existing `p100_moe_rows` kernel,
-which already supported them.
+needed a fix in `engine/src/moe.cuh` / `engine/src/engine.cu`: a fixed 32-wide unit
+size in the generic down-projection kernel that does not divide K-quant block sizes
+(`ERR moe_down: shape or type does not fit the units`), and the generic MoE dispatch
+not covering this engine's own `T_Q6_KH` ("Q6_K half-block") type, used only when
+card-folding halves `ffs` (`ERR moe: expert type 46 not handled`). The first is fixed
+inside the generic kernel, which now tiles in units of the weight type's own block width
+(`dn_unit`: 256 for the K-quants, 32 for everything else); `T_Q6_KH` now rides the
+existing `p100_moe_rows` kernel, which already supported it.
 
 ## Branches & provenance
 
