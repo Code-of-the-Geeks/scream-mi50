@@ -55,7 +55,6 @@ config pointing `exe` at `strata-split-1`; bring-up kit and profiles (256k, spec
 
 Everything with numbers and dead ends: [docs/gfx906/README.md](docs/gfx906/README.md) ·
 ISA findings: [docs/gfx906/FINDINGS.md](docs/gfx906/FINDINGS.md) ·
-dual-MI50 16 GB bring-up: [docs/gfx906/HANDOVER-DUAL-MI50.md](docs/gfx906/HANDOVER-DUAL-MI50.md) ·
 per-file port map: [docs/gfx906/PORTMAP.md](docs/gfx906/PORTMAP.md) ·
 patches vs upstream: [patches/gfx906/](patches/gfx906/).
 
@@ -63,8 +62,8 @@ patches vs upstream: [patches/gfx906/](patches/gfx906/).
 
 `strata-split-2` now loads and serves end to end on two physical MI50 16 GB cards
 (UD-Q4_K_XL, `--max-context 65536`). Cross-card wait-timeouts are **0** across a
-3k-prompt and a 55k-depth prompt, confirming the single-GPU-only deadlock class
-(HANDOVER-DUAL-MI50.md section 6) does not reproduce with two physical GPUs.
+3k-prompt and a 55k-depth prompt, confirming the single-GPU-only deadlock class does
+not reproduce with two physical GPUs.
 
 Two bugs surfaced only on this config (both masked on the 32 GB single-card build,
 where `ffs` is too large for `sh_in` or for Q6_K half-block repacking to trigger) and
