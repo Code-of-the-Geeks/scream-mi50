@@ -82,4 +82,4 @@ Upstream MIT license retained (`LICENSE`, `NOTICE.md`); port work (C) Code of th
 same MIT terms. This branch (`gfx906`) is based on upstream `20e8f0b`; `main` tracks upstream.
 Model: Unsloth Qwen4-35B-A3B UD-Q4_K_XL (Apache-2.0).
 
-Bringing up a **dual-MI50 16 GB** machine? Start at [HANDOVER-DUAL-MI50.md](HANDOVER-DUAL-MI50.md).
+Dual-MI50 16 GB bring-up procedures: [PROCEDURES.md](PROCEDURES.md).
